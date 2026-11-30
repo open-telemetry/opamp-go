@@ -1,6 +1,6 @@
 module github.com/open-telemetry/opamp-go/internal/tools
 
-go 1.25.0
+go 1.26.0
 
 require (
 	github.com/cespare/xxhash v1.1.0 // indirect
