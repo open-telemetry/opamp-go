@@ -74,6 +74,12 @@ func TestIsEqualAnyValue(t *testing.T) {
 			want: false,
 		},
 		{
+			name: "arrays differing after nil first element",
+			v1:   arrayValue(nil, intValue(2)),
+			v2:   arrayValue(nil, intValue(9)),
+			want: false,
+		},
+		{
 			name: "arrays of different lengths",
 			v1:   arrayValue(intValue(1)),
 			v2:   arrayValue(intValue(1), intValue(2)),
