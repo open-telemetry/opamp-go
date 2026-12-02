@@ -45,7 +45,8 @@ type Settings struct {
 
 	// WebSocketPongTimeout is how long the Server waits for any message or pong from
 	// the Agent before it considers the connection dead and closes it. It only applies
-	// when WebSocketPingInterval is set. If zero, 2 * WebSocketPingInterval is used.
+	// when WebSocketPingInterval is set. If zero, or lower than 2 * WebSocketPingInterval,
+	// 2 * WebSocketPingInterval is used, so an idle Agent isn't cut off between pings.
 	WebSocketPongTimeout time.Duration
 }
 

@@ -253,9 +253,10 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 
 	extendReadDeadline := func() {}
 	if interval := s.settings.WebSocketPingInterval; interval > 0 {
-		timeout := s.settings.WebSocketPongTimeout
-		if timeout <= 0 {
-			timeout = 2 * interval
+		timeout, raised := wsKeepaliveTimeout(interval, s.settings.WebSocketPongTimeout)
+		if raised {
+			s.logger.Debugf(reqCtx, "WebSocketPongTimeout %v is below 2 * WebSocketPingInterval, using %v",
+				s.settings.WebSocketPongTimeout, timeout)
 		}
 		stop := startWSKeepalive(wsConn, interval, timeout)
 		defer stop()
@@ -349,6 +350,20 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 			break
 		}
 	}
+}
+
+// wsKeepaliveTimeout returns the read timeout to use for the given ping interval.
+// It is never shorter than two intervals, otherwise an idle but healthy agent would
+// be cut off between pings. The bool is true when a configured value was raised.
+func wsKeepaliveTimeout(interval, timeout time.Duration) (time.Duration, bool) {
+	min := 2 * interval
+	if timeout <= 0 {
+		return min, false
+	}
+	if timeout < min {
+		return min, true
+	}
+	return timeout, false
 }
 
 // startWSKeepalive makes the connection detect dead peers. It sends a ping every
