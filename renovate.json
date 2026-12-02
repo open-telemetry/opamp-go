@@ -8,31 +8,5 @@
   "gitIgnoredAuthors": [
     "197425009+otelbot@users.noreply.github.com"
   ],
-  "postUpdateOptions": ["gomodTidyAll", "gomodUpdateImportPaths"],
-  "packageRules": [
-    {
-      "description": "Bump the go directive in internal/examples/go.mod when a new Go minor version is released. Renovate leaves the go directive alone by default.",
-      "matchManagers": ["gomod"],
-      "matchFileNames": ["internal/examples/go.mod"],
-      "matchDepTypes": ["golang"],
-      "matchDepNames": ["go"],
-      "rangeStrategy": "bump"
-    },
-    {
-      "description": "Don't bump the go directive for Go patch releases. The examples' Docker builder tag only tracks the minor version.",
-      "matchManagers": ["gomod"],
-      "matchDepTypes": ["golang"],
-      "matchDepNames": ["go"],
-      "matchUpdateTypes": ["patch"],
-      "enabled": false
-    },
-    {
-      "description": "Update the examples' golang builder image and the internal/examples/go.mod go directive together, so they stay on the same Go minor version. The release-age delay gives the golang image time to be published after a Go release.",
-      "matchFileNames": ["internal/examples/go.mod", "internal/examples/Dockerfile.*"],
-      "matchDepNames": ["go", "golang"],
-      "matchUpdateTypes": ["major", "minor"],
-      "groupName": "Go version for examples",
-      "minimumReleaseAge": "3 days"
-    }
-  ]
+  "postUpdateOptions": ["gomodTidyAll", "gomodUpdateImportPaths"]
 }
