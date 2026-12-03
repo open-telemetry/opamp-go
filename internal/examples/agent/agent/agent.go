@@ -19,7 +19,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/knadh/koanf"
+	"github.com/knadh/koanf/v2"
 	"github.com/knadh/koanf/parsers/yaml"
 	"github.com/knadh/koanf/providers/rawbytes"
 
