@@ -13,6 +13,13 @@ permissions:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # The minimum version from go.mod, and Go 1.27, which enables
+        # ML-DSA support (files with a go1.27 build constraint).
+        include:
+          - go-version-file: "go.mod"
+          - go-version: "1.27"
     steps:
       - name: Checkout Repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -21,7 +28,8 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: "go.mod"
+          go-version-file: ${{ matrix.go-version-file }}
+          go-version: ${{ matrix.go-version }}
           cache: false
       - name: Setup Go Environment
         run: |

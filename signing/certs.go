@@ -123,6 +123,8 @@ func newKey(alg Algorithm) (crypto.Signer, error) {
 		key, err = rsa.GenerateKey(rand.Reader, rsaMinModulusBits)
 	case AlgorithmEd25519:
 		_, key, err = ed25519.GenerateKey(rand.Reader)
+	case AlgorithmMLDSA87:
+		key, err = newMLDSAKey()
 	default:
 		return nil, fmt.Errorf("%w: %d", ErrUnsupportedAlgorithm, alg)
 	}

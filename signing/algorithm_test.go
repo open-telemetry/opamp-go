@@ -20,6 +20,7 @@ func TestAlgorithmString(t *testing.T) {
 		AlgorithmECDSAP384SHA384:   "ECDSA-P384-SHA384",
 		AlgorithmRSAPKCS1v15SHA256: "RSA-PKCS1v15-SHA256",
 		AlgorithmEd25519:           "Ed25519",
+		AlgorithmMLDSA87:           "ML-DSA-87",
 		Algorithm(99):              "unspecified",
 	}
 	for alg, want := range cases {

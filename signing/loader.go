@@ -108,7 +108,8 @@ func parsePrivateKeyPEM(data []byte) (crypto.Signer, error) {
 	if block == nil {
 		return nil, fmt.Errorf("%w: no PEM block found", ErrParsePrivateKey)
 	}
-	// PKCS#8 covers RSA, ECDSA, and Ed25519; PKCS#1 and EC are legacy forms.
+	// PKCS#8 covers RSA, ECDSA, Ed25519, and (from Go 1.27) ML-DSA; PKCS#1
+	// and EC are legacy forms.
 	if k, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
 		s, ok := k.(crypto.Signer)
 		if !ok {

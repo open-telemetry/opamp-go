@@ -69,15 +69,26 @@ func algorithmFromCert(cert *x509.Certificate) (Algorithm, error) {
 	case ed25519.PublicKey:
 		return AlgorithmEd25519, nil
 	default:
-		return AlgorithmUnspecified, fmt.Errorf("%w: unsupported public key type %T",
-			ErrUnsupportedAlgorithm, pub)
+		// ML-DSA is handled in algorithm_mldsa.go when built with Go 1.27
+		// or later; otherwise this reports an unsupported key type.
+		return algorithmFromOtherKey(pub)
 	}
+}
+
+// unsupportedKeyType is the error for a public key of a type with no
+// supported Algorithm.
+func unsupportedKeyType(pub crypto.PublicKey) (Algorithm, error) {
+	return AlgorithmUnspecified, fmt.Errorf("%w: unsupported public key type %T",
+		ErrUnsupportedAlgorithm, pub)
 }
 
 // signWithKey produces a detached signature over payload under alg. It uses
 // only the crypto.Signer interface, so hardware- or KMS-backed keys work as
 // well as in-memory standard library keys.
 func signWithKey(key crypto.Signer, alg Algorithm, payload []byte) ([]byte, error) {
+	if alg == AlgorithmMLDSA87 {
+		return signMLDSA(key, payload)
+	}
 	params, ok := algorithmParams[alg]
 	if !ok {
 		return nil, fmt.Errorf("%w: %d", ErrUnsupportedAlgorithm, alg)
@@ -98,6 +109,10 @@ func verifyWithCert(leaf *x509.Certificate, payload, signature []byte) error {
 	alg, err := algorithmFromCert(leaf)
 	if err != nil {
 		return err
+	}
+	if alg == AlgorithmMLDSA87 {
+		// Not leaf.CheckSignature: it does not apply the OpAMP context string.
+		return verifyMLDSA(leaf, payload, signature)
 	}
 	if err := leaf.CheckSignature(algorithmParams[alg].sigAlg, payload, signature); err != nil {
 		return fmt.Errorf("%w: %v", ErrSignatureMismatch, err)
