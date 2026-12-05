@@ -15,6 +15,7 @@ TOOLS_MOD     := $(TOOLS_MOD_DIR)/go.mod
 GOFUMPT       := go tool -modfile $(TOOLS_MOD) gofumpt
 GOIMPORTS     := go tool -modfile $(TOOLS_MOD) goimports
 GOACC	      := go tool -modfile $(TOOLS_MOD) go-acc
+GOVULNCHECK   := go tool -modfile $(TOOLS_MOD) govulncheck
 
 # Find all .proto files.
 BASELINE_PROTO_FILES := $(wildcard internal/opamp-spec/proto/opamp/v1/*.proto)
@@ -85,6 +86,10 @@ gomoddownload:
 .PHONY: install-tools
 install-tools:
 	go get -modfile $(TOOLS_MOD) tool
+
+.PHONY: govulncheck
+govulncheck:
+	$(GOVULNCHECK) ./...
 
 .PHONY: tidy
 tidy:
