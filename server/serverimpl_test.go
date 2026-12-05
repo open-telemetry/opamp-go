@@ -148,6 +148,35 @@ func TestServerStopClosesWebSocketConnections(t *testing.T) {
 	assert.True(t, closed.Load())
 }
 
+func TestServerStopClosesWebSocketConnectionsWhenContextDone(t *testing.T) {
+	var connected, closed atomic.Bool
+	callbacks := types.Callbacks{
+		OnConnecting: func(request *http.Request) types.ConnectionResponse {
+			return types.ConnectionResponse{Accept: true, ConnectionCallbacks: types.ConnectionCallbacks{
+				OnConnected:       func(ctx context.Context, conn types.Connection) { connected.Store(true) },
+				OnConnectionClose: func(conn types.Connection) { closed.Store(true) },
+			}}
+		},
+	}
+	settings := &StartSettings{Settings: Settings{Callbacks: callbacks}}
+	srv := startServer(t, settings)
+
+	conn, _, err := dialClient(settings)
+	require.NoError(t, err)
+	defer conn.Close()
+	eventually(t, func() bool { return connected.Load() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	assert.ErrorIs(t, srv.Stop(ctx), context.Canceled)
+
+	// The connection is closed even though Stop returned an error.
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, _, err = conn.ReadMessage()
+	assert.True(t, websocket.IsCloseError(err, websocket.CloseGoingAway), "got %v", err)
+	eventually(t, func() bool { return closed.Load() })
+}
+
 func TestServerAddrWithNonZeroPort(t *testing.T) {
 	srv := New(&sharedinternal.NopLogger{})
 	require.NotNil(t, srv)
@@ -943,6 +972,43 @@ func TestServerAttachAcceptConnection(t *testing.T) {
 
 	conn.Close()
 	eventually(t, func() bool { return atomic.LoadInt32(&connectionCloseCalled) == 1 })
+}
+
+func TestServerAttachRejectsWebSocketAfterStop(t *testing.T) {
+	var connected atomic.Bool
+	callbacks := types.Callbacks{
+		OnConnecting: func(request *http.Request) types.ConnectionResponse {
+			return types.ConnectionResponse{Accept: true, ConnectionCallbacks: types.ConnectionCallbacks{
+				OnConnected: func(ctx context.Context, conn types.Connection) { connected.Store(true) },
+			}}
+		},
+	}
+	srv := New(&sharedinternal.NopLogger{})
+	handlerFunc, _, err := srv.Attach(Settings{Callbacks: callbacks})
+	require.NoError(t, err)
+	hs := httptest.NewServer(http.HandlerFunc(handlerFunc))
+	defer hs.Close()
+	srvUrl := "ws://" + hs.Listener.Addr().String()
+
+	conn, _, err := websocket.DefaultDialer.Dial(srvUrl, nil)
+	require.NoError(t, err)
+	defer conn.Close()
+	eventually(t, func() bool { return connected.Load() })
+
+	require.NoError(t, srv.Stop(context.Background()))
+
+	// The open connection gets a close frame.
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, _, err = conn.ReadMessage()
+	assert.True(t, websocket.IsCloseError(err, websocket.CloseGoingAway), "got %v", err)
+
+	// The embedding server still routes requests here; they are refused
+	// before the upgrade.
+	_, resp, err := websocket.DefaultDialer.Dial(srvUrl, nil)
+	require.ErrorIs(t, err, websocket.ErrBadHandshake)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+	assert.Equal(t, "30", resp.Header.Get("Retry-After"))
 }
 
 func TestServerAttachSendMessagePlainHTTP(t *testing.T) {

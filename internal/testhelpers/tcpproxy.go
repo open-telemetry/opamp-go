@@ -66,7 +66,9 @@ func (p *TCPProxy) Start() error {
 func (p *TCPProxy) Stop() {
 	close(p.stopSignal)
 	// Unblock Accept, which does not observe stopSignal.
-	p.listener.Close()
+	if p.listener != nil {
+		p.listener.Close()
+	}
 }
 
 func (p *TCPProxy) IncomingEndpoint() string {
