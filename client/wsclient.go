@@ -146,6 +146,11 @@ func (c *wsClient) Start(ctx context.Context, settings types.StartSettings) erro
 }
 
 func (c *wsClient) Stop(ctx context.Context) error {
+	c.scheduleAgentDisconnect()
+	return c.common.Stop(ctx)
+}
+
+func (c *wsClient) scheduleAgentDisconnect() {
 	// AgentDisconnect MUST be set in the last AgentToServer message sent from the Client to the Server.
 	c.sender.NextMessage().Update(
 		func(msg *protobufs.AgentToServer) {
@@ -153,7 +158,6 @@ func (c *wsClient) Stop(ctx context.Context) error {
 		},
 	)
 	c.sender.ScheduleSend()
-	return c.common.Stop(ctx)
 }
 
 func (c *wsClient) AgentDescription() *protobufs.AgentDescription {
@@ -333,18 +337,21 @@ func (c *wsClient) ensureConnected(ctx context.Context, bpolicy types.BackoffPol
 	interval := delay
 
 	for {
-		timer := time.NewTimer(interval)
 		next := bpolicy.NextBackOff()
 		if next < 0 {
 			err := errors.New("invalid backoff policy time")
 			c.lastInternalErr.Store(&err)
 			return 0, err
 		}
+		timer := time.NewTimer(interval)
 		interval = next
 
 		select {
 		case <-timer.C:
 			{
+				if err := ctx.Err(); err != nil {
+					return 0, err
+				}
 				if retryAfter, err := c.tryConnectOnce(ctx); err != nil {
 					c.lastInternalErr.Store(&err)
 					if errors.Is(err, context.Canceled) {
@@ -451,7 +458,10 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 	// until it received a Close message from the server which means the server has no more messages.
 	receiverCtx, stopReceiver := context.WithCancel(context.Background())
 	defer stopReceiver()
-	r.Start(receiverCtx)
+	r.Start(receiverCtx, func() {
+		c.scheduleAgentDisconnect()
+		stopSender()
+	})
 
 	select {
 	case <-c.sender.IsStopped():
@@ -481,15 +491,13 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 		}
 		res.attested = r.WasAttested()
 	case <-r.IsStopped():
-		// If we exited receiverLoop it means there is a connection error, we cannot
-		// read messages anymore. We need to start over.
-
 		stopSender()
 		<-c.sender.IsStopped()
 		res.attestationFailed = r.WasAttestationFailure()
 		res.connectionFailed = r.WasConnectionError()
 		res.attested = r.WasAttested()
 	}
+	res.retryAfter = r.RetryAfter()
 	return
 }
 
@@ -499,6 +507,7 @@ type cycleResult struct {
 	connectionFailed  bool
 	attested          bool
 	nextDelay         time.Duration // next interval of the retry sequence
+	retryAfter        time.Duration // server-requested delay (RetryInfo), if any
 }
 
 func (c *wsClient) runUntilStopped(ctx context.Context) {
@@ -543,6 +552,10 @@ func (c *wsClient) runUntilStopped(ctx context.Context) {
 			} else {
 				c.common.Logger.Errorf(ctx, "%s, will retry in %v.", reason, delay)
 			}
+		}
+		if res.retryAfter > delay {
+			// Honor a server's throttling request (RetryInfo).
+			delay = res.retryAfter
 		}
 
 		sendFirstMessage = false

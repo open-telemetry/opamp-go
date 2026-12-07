@@ -28,6 +28,9 @@ type wsReceiver struct {
 	// Indicates that the receiver has fully stopped.
 	stopped chan struct{}
 
+	onThrottle func()
+	retryAfter internal.OptionalDuration
+
 	// Why the loop exited; set before stopped is closed, so read only after
 	// <-IsStopped(). connectionError is an abnormal close with attestation
 	// enabled, which usually means the server cannot sign.
@@ -75,7 +78,8 @@ func NewWSReceiver(
 }
 
 // Start starts the receiver loop.
-func (r *wsReceiver) Start(ctx context.Context) {
+func (r *wsReceiver) Start(ctx context.Context, onThrottle func()) {
+	r.onThrottle = onThrottle
 	go r.ReceiverLoop(ctx)
 }
 
@@ -100,6 +104,11 @@ func (r *wsReceiver) WasAttested() bool {
 // close with attestation enabled. Only valid after <-IsStopped() returns.
 func (r *wsReceiver) WasConnectionError() bool {
 	return r.connectionError
+}
+
+// RetryAfter must be called after IsStopped is closed.
+func (r *wsReceiver) RetryAfter() time.Duration {
+	return r.retryAfter.Duration
 }
 
 // ReceiverLoop runs the receiver loop.
@@ -151,7 +160,15 @@ func (r *wsReceiver) ReceiverLoop(ctx context.Context) {
 					}
 					return
 				}
-				r.processor.ProcessReceivedMessage(ctx, res.message)
+				if r.retryAfter.Defined {
+					// Keep reading for the WebSocket close handshake.
+					continue
+				}
+
+				r.retryAfter = r.processor.ProcessReceivedMessage(ctx, res.message)
+				if r.retryAfter.Defined && r.onThrottle != nil {
+					r.onThrottle()
+				}
 			}
 		}
 	}
