@@ -3306,6 +3306,18 @@ func TestSetCommandStatusWithoutCapability(t *testing.T) {
 	})
 }
 
+func TestSetCommandStatusNil(t *testing.T) {
+	testClients(t, func(t *testing.T, client OpAMPClient) {
+		settings := createNoServerSettings()
+		settings.Capabilities = coreCapabilities | protobufs.AgentCapabilities_AgentCapabilities_ReportsCommandStatus
+		startClient(t, settings, client)
+
+		require.Error(t, client.SetCommandStatus(nil))
+
+		require.NoError(t, client.Stop(t.Context()))
+	})
+}
+
 // TestSetCommandStatusAsync tests that when the server sends a command, the
 // client reports EXECUTING automatically, and then the agent can asynchronously
 // report COMPLETED via SetCommandStatus with the same command id.

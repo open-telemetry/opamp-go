@@ -149,3 +149,84 @@ func assertCommandStatus(t *testing.T, expected, actual *protobufs.CommandStatus
 	assert.Equal(t, expected.Status, actual.Status)
 	assert.Equal(t, expected.ErrorMessage, actual.ErrorMessage)
 }
+
+func TestCommandStatusReportedInFullState(t *testing.T) {
+	tests := []struct {
+		name         string
+		capabilities protobufs.AgentCapabilities
+		wantStatus   bool
+	}{
+		{
+			name:         "capability set",
+			capabilities: protobufs.AgentCapabilities_AgentCapabilities_ReportsCommandStatus,
+			wantStatus:   true,
+		},
+		{
+			name:         "capability not set",
+			capabilities: protobufs.AgentCapabilities_AgentCapabilities_ReportsStatus,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			clientSyncedState := &ClientSyncedState{}
+			require.NoError(t, clientSyncedState.SetCapabilities(&test.capabilities))
+			require.NoError(t, clientSyncedState.SetCommandStatus(&protobufs.CommandStatus{
+				CommandId: []byte("command-1"),
+				Status:    protobufs.CommandStatuses_CommandStatuses_COMPLETED,
+			}))
+			sender := NewSender(&sharedinternal.NopLogger{})
+			callbacks := types.Callbacks{}
+			callbacks.SetDefaults()
+
+			processor := newReceivedProcessor(&sharedinternal.NopLogger{}, callbacks, sender, clientSyncedState, nil, new(sync.Mutex), time.Second)
+			processor.ProcessReceivedMessage(t.Context(), &protobufs.ServerToAgent{
+				Flags: uint64(protobufs.ServerToAgentFlags_ServerToAgentFlags_ReportFullState),
+			})
+
+			status := sender.NextMessage().PopPending().GetCommandStatus()
+			if test.wantStatus {
+				require.NotNil(t, status)
+				assert.Equal(t, []byte("command-1"), status.CommandId)
+				assert.Equal(t, protobufs.CommandStatuses_CommandStatuses_COMPLETED, status.Status)
+			} else {
+				assert.Nil(t, status)
+			}
+		})
+	}
+}
+
+func TestRcvCommandNil(t *testing.T) {
+	capabilities := protobufs.AgentCapabilities_AgentCapabilities_AcceptsRestartCommand |
+		protobufs.AgentCapabilities_AgentCapabilities_ReportsCommandStatus
+	clientSyncedState := &ClientSyncedState{}
+	require.NoError(t, clientSyncedState.SetCapabilities(&capabilities))
+	sender := NewSender(&sharedinternal.NopLogger{})
+	called := false
+	callbacks := types.Callbacks{
+		OnCommand: func(context.Context, *protobufs.ServerToAgentCommand) error {
+			called = true
+			return nil
+		},
+	}
+	callbacks.SetDefaults()
+
+	processor := newReceivedProcessor(&sharedinternal.NopLogger{}, callbacks, sender, clientSyncedState, nil, new(sync.Mutex), time.Second)
+	processor.rcvCommand(t.Context(), nil)
+
+	assert.False(t, called)
+	assert.Nil(t, clientSyncedState.CommandStatus())
+}
+
+func TestSetCommandStatusNilIsNotSent(t *testing.T) {
+	clientSyncedState := &ClientSyncedState{}
+	sender := NewSender(&sharedinternal.NopLogger{})
+	callbacks := types.Callbacks{}
+	callbacks.SetDefaults()
+
+	processor := newReceivedProcessor(&sharedinternal.NopLogger{}, callbacks, sender, clientSyncedState, nil, new(sync.Mutex), time.Second)
+	processor.setCommandStatus(t.Context(), nil)
+
+	assert.Nil(t, clientSyncedState.CommandStatus())
+	assert.Nil(t, sender.NextMessage().PopPending())
+}
