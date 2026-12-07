@@ -331,8 +331,7 @@ func (ServerErrorResponseType) EnumDescriptor() ([]byte, []int) {
 type CommandType int32
 
 const (
-	// The Agent should restart. This request will be ignored if the Agent does not
-	// support restart.
+	// The Agent should restart.
 	CommandType_CommandType_Restart CommandType = 0
 )
 
@@ -830,8 +829,7 @@ type AgentToServer struct {
 	// Status: [Development]
 	ConnectionSettingsStatus *ConnectionSettingsStatus `protobuf:"bytes,15,opt,name=connection_settings_status,json=connectionSettingsStatus,proto3" json:"connection_settings_status,omitempty"`
 	// The status of a command that was previously received from the Server in
-	// ServerToAgent.command. This field SHOULD be unset if the command status
-	// is unchanged since the last AgentToServer message.
+	// ServerToAgent.command.
 	// Status: [Development]
 	CommandStatus *CommandStatus `protobuf:"bytes,16,opt,name=command_status,json=commandStatus,proto3" json:"command_status,omitempty"`
 }
@@ -2666,7 +2664,9 @@ type ServerToAgentCommand struct {
 	// An optional identifier of this command, assigned by the Server. If set, the
 	// Agent that has the ReportsCommandStatus capability MUST copy it to
 	// CommandStatus.command_id when reporting the status of this command.
-	// The Server SHOULD use a value that is unique per Agent, for example a UUID.
+	// The Server SHOULD use a value that is unique per Agent, for example a UUID,
+	// and MUST NOT reuse a command_id for a different command. See the
+	// specification for how the Agent MAY handle a repeated command_id.
 	// Status: [Development]
 	CommandId []byte `protobuf:"bytes,2,opt,name=command_id,json=commandId,proto3" json:"command_id,omitempty"`
 }
@@ -3113,7 +3113,7 @@ type CommandStatus struct {
 	// The type of the command this status refers to.
 	Type   CommandType     `protobuf:"varint,2,opt,name=type,proto3,enum=opamp.proto.v1.CommandType" json:"type,omitempty"`
 	Status CommandStatuses `protobuf:"varint,3,opt,name=status,proto3,enum=opamp.proto.v1.CommandStatuses" json:"status,omitempty"`
-	// Optional error message if status==FAILED.
+	// Optional error message if status is FAILED or UNSUPPORTED.
 	ErrorMessage string `protobuf:"bytes,4,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
 }
 
