@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cenkalti/backoff/v4"
+	"github.com/cenkalti/backoff/v6"
 	"github.com/gorilla/websocket"
 
 	dialer "github.com/elastic/proxy-connect-dialer-go"
