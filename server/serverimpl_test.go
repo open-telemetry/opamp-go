@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 	"github.com/madflojo/testcerts"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -50,11 +50,53 @@ func startServerWithLogger(t *testing.T, settings *StartSettings, logger clientt
 	return srv
 }
 
-func dialClient(serverSettings *StartSettings) (*websocket.Conn, *http.Response, error) {
+// wsTestConn is a client WebSocket connection used by the tests.
+type wsTestConn struct {
+	*websocket.Conn
+	netConn net.Conn
+}
+
+func (c *wsTestConn) ReadMessage() (websocket.MessageType, []byte, error) {
+	return c.Read(context.Background())
+}
+
+func (c *wsTestConn) WriteMessage(mt websocket.MessageType, data []byte) error {
+	return c.Write(context.Background(), mt, data)
+}
+
+// Close closes the connection without a closing handshake.
+func (c *wsTestConn) Close() error {
+	return c.CloseNow()
+}
+
+func (c *wsTestConn) LocalAddr() net.Addr {
+	return c.netConn.LocalAddr()
+}
+
+func dialURL(srvUrl string, enableCompression bool) (*wsTestConn, *http.Response, error) {
+	var netConn net.Conn
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			netConn = c
+			return c, err
+		},
+	}
+	opts := &websocket.DialOptions{HTTPClient: &http.Client{Transport: transport}}
+	if enableCompression {
+		opts.CompressionMode = websocket.CompressionNoContextTakeover
+	}
+	conn, resp, err := websocket.Dial(context.Background(), srvUrl, opts)
+	if err != nil {
+		return nil, resp, err
+	}
+	conn.SetReadLimit(-1)
+	return &wsTestConn{Conn: conn, netConn: netConn}, resp, nil
+}
+
+func dialClient(serverSettings *StartSettings) (*wsTestConn, *http.Response, error) {
 	srvUrl := "ws://" + serverSettings.ListenEndpoint + serverSettings.ListenPath
-	dailer := websocket.DefaultDialer
-	dailer.EnableCompression = serverSettings.EnableCompression
-	return websocket.DefaultDialer.Dial(srvUrl, nil)
+	return dialURL(srvUrl, serverSettings.EnableCompression)
 }
 
 func TestServerStartStop(t *testing.T) {
@@ -283,7 +325,7 @@ func TestDisconnectClientWSConnection(t *testing.T) {
 	assert.True(t, atomic.LoadInt32(&connectionCloseCalled) == 0)
 
 	// Close connection from client side
-	clientConn := newWSConnection(conn, sharedinternal.DefaultMaxMessageSize)
+	clientConn := newWSConnection(conn.Conn, conn.netConn, sharedinternal.DefaultMaxMessageSize)
 	err = clientConn.Disconnect()
 	assert.NoError(t, err)
 
@@ -409,7 +451,7 @@ func TestServerReceiveSendMessage(t *testing.T) {
 	}
 	bytes, err := proto.Marshal(&sendMsg)
 	require.NoError(t, err)
-	err = conn.WriteMessage(websocket.BinaryMessage, bytes)
+	err = conn.WriteMessage(websocket.MessageBinary, bytes)
 	require.NoError(t, err)
 
 	// Wait until Server receives the message.
@@ -419,7 +461,7 @@ func TestServerReceiveSendMessage(t *testing.T) {
 	// Read Server's response.
 	mt, bytes, err := conn.ReadMessage()
 	require.NoError(t, err)
-	require.EqualValues(t, websocket.BinaryMessage, mt)
+	require.EqualValues(t, websocket.MessageBinary, mt)
 
 	// Decode the response.
 
@@ -471,13 +513,13 @@ func TestServerReceiveSendErrorMessage(t *testing.T) {
 	defer conn.Close()
 
 	// Send an invalid message to the Server. This should result in calling OnReadMessageError().
-	err := conn.WriteMessage(websocket.TextMessage, []byte("abc"))
+	err := conn.WriteMessage(websocket.MessageText, []byte("abc"))
 	require.NoError(t, err)
 
 	// Wait until Server receives the message.
 	eventually(t, func() bool { return rcvMsg.Load() != nil })
 	errInfo := rcvMsg.Load().(ErrorInfo)
-	assert.EqualValues(t, websocket.TextMessage, errInfo.mt)
+	assert.EqualValues(t, websocket.MessageText, errInfo.mt)
 	assert.EqualValues(t, []byte("abc"), errInfo.msgByte)
 	assert.NotNil(t, errInfo.err)
 }
@@ -515,18 +557,19 @@ func TestServerWebSocketRequestMessageSizeLimit(t *testing.T) {
 	}
 	b, err := proto.Marshal(&sendMsg)
 	require.NoError(t, err)
-	require.NoError(t, conn.WriteMessage(websocket.BinaryMessage, b))
+	require.NoError(t, conn.WriteMessage(websocket.MessageBinary, b))
 
-	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	_, _, err = conn.ReadMessage()
+	readCtx, cancelRead := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelRead()
+	_, _, err = conn.Read(readCtx)
 	require.Error(t, err)
-	assert.True(t, websocket.IsCloseError(err, websocket.CloseMessageTooBig), "expected close 1009, got %v", err)
+	assert.True(t, websocket.CloseStatus(err) == websocket.StatusMessageTooBig, "expected close 1009, got %v", err)
 	assert.False(t, onMessageCalled.Load(), "oversized request must fail before OnMessage")
 	eventually(t, onReadMessageErrorCalled.Load)
 }
 
 func TestServerOnMessageResponseError(t *testing.T) {
-	var conn *websocket.Conn
+	var conn *wsTestConn
 	var rcvMsg atomic.Value
 	var onMessageResponseErrorCalled atomic.Bool
 	callbacks := types.Callbacks{
@@ -571,7 +614,7 @@ func TestServerOnMessageResponseError(t *testing.T) {
 	}
 	bytes, err := proto.Marshal(&sendMsg)
 	require.NoError(t, err)
-	err = conn.WriteMessage(websocket.BinaryMessage, bytes)
+	err = conn.WriteMessage(websocket.MessageBinary, bytes)
 	require.NoError(t, err)
 
 	// Wait until Server receives the message.
@@ -617,7 +660,7 @@ func TestServerWebSocketResponseMessageSizeLimit(t *testing.T) {
 	require.NoError(t, err)
 	defer conn.Close()
 
-	require.NoError(t, conn.WriteMessage(websocket.BinaryMessage, nil))
+	require.NoError(t, conn.WriteMessage(websocket.MessageBinary, nil))
 	eventually(t, onMessageResponseErrorCalled.Load)
 }
 
@@ -683,7 +726,7 @@ func TestServerReceiveSendMessageWithCompression(t *testing.T) {
 			}
 			bytes, err := proto.Marshal(&sendMsg)
 			require.NoError(t, err)
-			err = conn.WriteMessage(websocket.BinaryMessage, bytes)
+			err = conn.WriteMessage(websocket.MessageBinary, bytes)
 			require.NoError(t, err)
 
 			// Wait until Server receives the message.
@@ -693,7 +736,7 @@ func TestServerReceiveSendMessageWithCompression(t *testing.T) {
 			// Read Server's response.
 			mt, bytes, err := conn.ReadMessage()
 			require.NoError(t, err)
-			require.EqualValues(t, websocket.BinaryMessage, mt)
+			require.EqualValues(t, websocket.MessageBinary, mt)
 
 			// Decode the response.
 
@@ -907,7 +950,7 @@ func TestServerAttachAcceptConnection(t *testing.T) {
 
 	// Connect using WebSocket client.
 	srvUrl := "ws://" + hs.Listener.Addr().String() + path
-	conn, resp, err := websocket.DefaultDialer.Dial(srvUrl, nil)
+	conn, resp, err := dialURL(srvUrl, false)
 
 	// Verify that connection is successful.
 	assert.NoError(t, err)
@@ -1341,7 +1384,7 @@ func TestServerCallsHTTPMiddlewareOverHTTP(t *testing.T) {
 }
 
 func BenchmarkSendToClient(b *testing.B) {
-	clientConnections := []*websocket.Conn{}
+	clientConnections := []*wsTestConn{}
 	serverConnections := []types.Connection{}
 	srvConnectionsMutex := sync.Mutex{}
 	callbacks := types.Callbacks{
@@ -1478,7 +1521,7 @@ func TestServerNotResponse(t *testing.T) {
 	}
 	bytes, err := proto.Marshal(&sendMsg)
 	require.NoError(t, err)
-	err = conn.WriteMessage(websocket.BinaryMessage, bytes)
+	err = conn.WriteMessage(websocket.MessageBinary, bytes)
 	require.NoError(t, err)
 
 	// Wait until Server receives the WebSocket message.
@@ -1491,8 +1534,10 @@ func TestServerNotResponse(t *testing.T) {
 	require.NoError(t, srvConn.Load().(net.Conn).Close())
 
 	// Read Server's response.
+	// The connection was closed without a closing handshake.
 	_, _, err = conn.ReadMessage()
-	require.True(t, websocket.IsCloseError(err, websocket.CloseAbnormalClosure))
+	require.Error(t, err)
+	require.Equal(t, websocket.StatusCode(-1), websocket.CloseStatus(err))
 }
 
 func TestServerTLS(t *testing.T) {
