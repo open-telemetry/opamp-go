@@ -1,11 +1,12 @@
 package internal
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -37,43 +38,36 @@ func DecodeWSMessage(bytes []byte, msg proto.Message) error {
 	return nil
 }
 
-func WriteWSMessage(conn *websocket.Conn, msg proto.Message, maxMessageSize int64) error {
-	data, err := proto.Marshal(msg)
+// WriteWSMessage encodes msg, preceded by the message header, and writes it to
+// conn as a single binary WebSocket message.
+//
+// Note that github.com/coder/websocket closes the connection if ctx is done
+// before the write completes.
+func WriteWSMessage(ctx context.Context, conn *websocket.Conn, msg proto.Message, maxMessageSize int64) error {
+	// Encode header as a varint, then append the encoded message.
+	buf := binary.AppendUvarint(nil, wsMsgHeader)
+	buf, err := proto.MarshalOptions{}.MarshalAppend(buf, msg)
 	if err != nil {
 		return fmt.Errorf("marshal message: %w", err)
 	}
 
-	// Encode header as a varint.
-	hdrBuf := make([]byte, binary.MaxVarintLen64)
-	n := binary.PutUvarint(hdrBuf, wsMsgHeader)
-	hdrBuf = hdrBuf[:n]
-
-	if err := CheckSizeLimit(int64(len(hdrBuf)+len(data)), maxMessageSize, "websocket message"); err != nil {
+	if err := CheckSizeLimit(int64(len(buf)), maxMessageSize, "websocket message"); err != nil {
 		return err
 	}
 
-	writer, err := conn.NextWriter(websocket.BinaryMessage)
-	if err != nil {
-		return fmt.Errorf("next writer: %w", err)
-	}
-
-	// Write the header bytes.
-	_, err = writer.Write(hdrBuf)
-	if err != nil {
-		writer.Close()
-		return fmt.Errorf("write header: %w", err)
-	}
-
-	// Write the encoded data.
-	_, err = writer.Write(data)
-	if err != nil {
-		writer.Close()
-		return fmt.Errorf("write data: %w", err)
-	}
-
-	err = writer.Close()
-	if err != nil {
-		return fmt.Errorf("close writer: %w", err)
+	if err := conn.Write(ctx, websocket.MessageBinary, buf); err != nil {
+		return fmt.Errorf("write message: %w", err)
 	}
 	return nil
+}
+
+// WSReadLimit converts an OpAMP max message size (negative means unlimited)
+// into a read limit for (*websocket.Conn).SetReadLimit. The WebSocket library
+// applies a 32 KiB limit unless it is told otherwise, so the limit must always
+// be set.
+func WSReadLimit(maxMessageSize int64) int64 {
+	if maxMessageSize < 0 {
+		return -1
+	}
+	return maxMessageSize
 }

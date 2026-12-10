@@ -1,8 +1,10 @@
 package internal
 
 import (
+	"context"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -10,10 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 	"github.com/stretchr/testify/assert"
 	"google.golang.org/protobuf/proto"
 
+	sharedinternal "github.com/open-telemetry/opamp-go/internal"
 	"github.com/open-telemetry/opamp-go/internal/testhelpers"
 	"github.com/open-telemetry/opamp-go/protobufs"
 )
@@ -29,6 +32,8 @@ type MockServer struct {
 	onRequest   func(w http.ResponseWriter, r *http.Request)
 	onConnect   func(r *http.Request)
 	onWSConnect func(conn *websocket.Conn)
+	onWSNetConn func(conn *websocket.Conn, netConn net.Conn)
+	onWSClosed  func(err error)
 	onMessage   func(msg *protobufs.AgentToServer) *protobufs.ServerToAgent
 
 	expectedHandlers  chan receivedMessageHandler
@@ -52,6 +57,23 @@ func (m *MockServer) SetOnConnect(f func(r *http.Request)) {
 func (m *MockServer) SetOnWSConnect(f func(conn *websocket.Conn)) {
 	m.mu.Lock()
 	m.onWSConnect = f
+	m.mu.Unlock()
+}
+
+// SetOnWSNetConn sets a function that is called with the WebSocket connection
+// and the network connection it runs on when a WebSocket connection is accepted.
+func (m *MockServer) SetOnWSNetConn(f func(conn *websocket.Conn, netConn net.Conn)) {
+	m.mu.Lock()
+	m.onWSNetConn = f
+	m.mu.Unlock()
+}
+
+// SetOnWSClosed sets a function that is called with the error that ended
+// reading from a WebSocket connection. When the client closed the connection
+// with a closing handshake, websocket.CloseStatus(err) returns its status code.
+func (m *MockServer) SetOnWSClosed(f func(err error)) {
+	m.mu.Lock()
+	m.onWSClosed = f
 	m.mu.Unlock()
 }
 
@@ -165,27 +187,40 @@ func (m *MockServer) EnableCompression() {
 }
 
 func (m *MockServer) handleWebSocket(w http.ResponseWriter, r *http.Request) {
-	upgrader := websocket.Upgrader{
-		EnableCompression: m.enableCompression,
+	opts := &websocket.AcceptOptions{}
+	if m.enableCompression {
+		opts.CompressionMode = websocket.CompressionNoContextTakeover
 	}
 
-	conn, err := upgrader.Upgrade(w, r, nil)
+	hijackRecorder := sharedinternal.NewHijackRecorder(w)
+	conn, err := websocket.Accept(hijackRecorder, r, opts)
 	if err != nil {
 		return
 	}
+	conn.SetReadLimit(-1)
+
 	m.mu.RLock()
 	onWSConnect := m.onWSConnect
+	onWSNetConn := m.onWSNetConn
 	m.mu.RUnlock()
 	if onWSConnect != nil {
 		onWSConnect(conn)
 	}
+	if onWSNetConn != nil {
+		onWSNetConn(conn, hijackRecorder.Conn())
+	}
 	for {
-		var messageType int
-		var msgBytes []byte
-		if messageType, msgBytes, err = conn.ReadMessage(); err != nil {
+		messageType, msgBytes, err := conn.Read(context.Background())
+		if err != nil {
+			m.mu.RLock()
+			onWSClosed := m.onWSClosed
+			m.mu.RUnlock()
+			if onWSClosed != nil {
+				onWSClosed(err)
+			}
 			return
 		}
-		assert.EqualValues(m.t, websocket.BinaryMessage, messageType)
+		assert.EqualValues(m.t, websocket.MessageBinary, messageType)
 
 		if len(msgBytes) > 0 && msgBytes[0] == 0 {
 			// New message format. The Protobuf message is preceded by a zero byte header.
@@ -200,7 +235,7 @@ func (m *MockServer) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			// Prepend zero-byte header.
 			msgBytes = append([]byte{0}, msgBytes...)
 
-			err = conn.WriteMessage(websocket.BinaryMessage, msgBytes)
+			err = conn.Write(context.Background(), websocket.MessageBinary, msgBytes)
 			if err != nil {
 				log.Fatal("cannot send:", err)
 			}

@@ -13,7 +13,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/open-telemetry/opamp-go/client/types"
@@ -37,8 +37,8 @@ type server struct {
 	logger   types.Logger
 	settings Settings
 
-	// Upgrader to use to upgrade HTTP to WebSocket.
-	wsUpgrader websocket.Upgrader
+	// Options to use to upgrade HTTP to WebSocket.
+	wsAcceptOptions *websocket.AcceptOptions
 
 	// The listening HTTP Server after successful Start() call. Nil if Start()
 	// is not called or was not successful.
@@ -85,8 +85,8 @@ func (s *server) Attach(settings Settings) (HTTPHandlerFunc, ConnContext, error)
 	s.settings = settings
 	s.settings.MaxMessageSize = internal.ResolveMaxMessageSize(settings.MaxMessageSize)
 	s.settings.Callbacks.SetDefaults()
-	s.wsUpgrader = websocket.Upgrader{
-		EnableCompression: settings.EnableCompression,
+	s.wsAcceptOptions = &websocket.AcceptOptions{
+		CompressionMode: wsCompressionMode(settings.EnableCompression),
 	}
 	return s.httpHandler, contextWithConn, nil
 }
@@ -232,8 +232,10 @@ func (s *server) httpHandler(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// No, it is a WebSocket. Upgrade it.
-	conn, err := s.wsUpgrader.Upgrade(w, req, nil)
+	// No, it is a WebSocket. Upgrade it. Record the hijacked network
+	// connection, as the WebSocket library does not expose it.
+	hijackRecorder := internal.NewHijackRecorder(w)
+	conn, err := websocket.Accept(hijackRecorder, req, s.wsAcceptOptions)
 	if err != nil {
 		s.logger.Errorf(req.Context(), "Cannot upgrade HTTP connection to WebSocket: %v", err)
 		return
@@ -241,14 +243,21 @@ func (s *server) httpHandler(w http.ResponseWriter, req *http.Request) {
 
 	// Return from this func to reduce memory usage.
 	// Handle the connection on a separate goroutine.
-	go s.handleWSConnection(req.Context(), conn, &connectionCallbacks)
+	go s.handleWSConnection(req.Context(), conn, hijackRecorder.Conn(), &connectionCallbacks)
 }
 
-func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Conn, connectionCallbacks *serverTypes.ConnectionCallbacks) {
-	if s.settings.MaxMessageSize >= 0 {
-		wsConn.SetReadLimit(s.settings.MaxMessageSize)
+// wsCompressionMode returns the WebSocket compression mode for the
+// EnableCompression setting.
+func wsCompressionMode(enableCompression bool) websocket.CompressionMode {
+	if enableCompression {
+		return websocket.CompressionNoContextTakeover
 	}
-	agentConn := newWSConnection(wsConn, s.settings.MaxMessageSize)
+	return websocket.CompressionDisabled
+}
+
+func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Conn, netConn net.Conn, connectionCallbacks *serverTypes.ConnectionCallbacks) {
+	wsConn.SetReadLimit(internal.WSReadLimit(s.settings.MaxMessageSize))
+	agentConn := newWSConnection(wsConn, netConn, s.settings.MaxMessageSize)
 
 	defer func() {
 		// Close the connection when all is done.
@@ -276,10 +285,10 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 		request := protobufs.AgentToServer{}
 
 		// Block until the next message can be read.
-		mt, msgBytes, err := wsConn.ReadMessage()
+		mt, msgBytes, err := readWSMessage(msgContext, wsConn)
 		isBreak, err := func() (bool, error) {
 			if err != nil {
-				if !websocket.IsUnexpectedCloseError(err, websocket.CloseNormalClosure) {
+				if !isUnexpectedCloseError(err) {
 					// This is a normal closing of the WebSocket connection.
 					s.logger.Debugf(msgContext, "Agent disconnected: %v", err)
 					return true, err
@@ -287,7 +296,7 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 				s.logger.Errorf(msgContext, "Cannot read a message from WebSocket: %v", err)
 				return true, err
 			}
-			if mt != websocket.BinaryMessage {
+			if mt != int(websocket.MessageBinary) {
 				err = fmt.Errorf("unexpected message type: %v, must be binary message", mt)
 				s.logger.Errorf(msgContext, "Cannot process a message from WebSocket: %v", err)
 				return false, err
@@ -302,7 +311,7 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 			return false, nil
 		}()
 		if err != nil {
-			if !websocket.IsCloseError(err, websocket.CloseNormalClosure) {
+			if websocket.CloseStatus(err) != websocket.StatusNormalClosure {
 				connectionCallbacks.OnReadMessageError(agentConn, mt, msgBytes, err)
 			}
 			if isBreak {
@@ -334,6 +343,23 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 			break
 		}
 	}
+}
+
+// readWSMessage reads the next message from wsConn. The message type is
+// returned as an int for OnReadMessageError; it is -1 when the read fails.
+func readWSMessage(ctx context.Context, wsConn *websocket.Conn) (int, []byte, error) {
+	mt, msgBytes, err := wsConn.Read(ctx)
+	if err != nil {
+		return -1, nil, err
+	}
+	return int(mt), msgBytes, nil
+}
+
+// isUnexpectedCloseError reports whether err is a WebSocket close error with a
+// status code other than normal closure.
+func isUnexpectedCloseError(err error) bool {
+	code := websocket.CloseStatus(err)
+	return code != -1 && code != websocket.StatusNormalClosure
 }
 
 func readAllLimited(w http.ResponseWriter, r io.ReadCloser, limit int64, kind string) ([]byte, error) {

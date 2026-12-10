@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 	"github.com/open-telemetry/opamp-go/client/types"
 	"github.com/open-telemetry/opamp-go/internal"
 	"github.com/open-telemetry/opamp-go/protobufs"
@@ -68,59 +68,41 @@ func (r *wsReceiver) RetryAfter() time.Duration {
 }
 
 // ReceiverLoop runs the receiver loop.
-// To stop the receiver cancel the context and close the websocket connection
+// To stop the receiver cancel the context. Note that cancelling the context
+// while a read is in progress closes the websocket connection.
 func (r *wsReceiver) ReceiverLoop(ctx context.Context) {
-	type receivedMessage struct {
-		message *protobufs.ServerToAgent
-		err     error
-	}
-
 	defer func() { close(r.stopped) }()
 
 	for {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return
-		default:
-			result := make(chan receivedMessage, 1)
+		}
 
-			// To stop this goroutine, close the websocket connection
-			go func() {
-				var message protobufs.ServerToAgent
-				err := r.receiveMessage(&message)
-				result <- receivedMessage{&message, err}
-			}()
-
-			select {
-			case <-ctx.Done():
-				return
-			case res := <-result:
-				if res.err != nil {
-					if !websocket.IsCloseError(res.err, websocket.CloseNormalClosure) {
-						r.logger.Errorf(ctx, "Unexpected error while receiving: %v", res.err)
-					}
-					return
-				}
-				if r.retryAfter.Defined {
-					// Keep reading for the WebSocket close handshake.
-					continue
-				}
-
-				r.retryAfter = r.processor.ProcessReceivedMessage(ctx, res.message)
-				if r.retryAfter.Defined && r.onThrottle != nil {
-					r.onThrottle()
-				}
+		var message protobufs.ServerToAgent
+		if err := r.receiveMessage(ctx, &message); err != nil {
+			if ctx.Err() == nil && websocket.CloseStatus(err) != websocket.StatusNormalClosure {
+				r.logger.Errorf(ctx, "Unexpected error while receiving: %v", err)
 			}
+			return
+		}
+		if r.retryAfter.Defined {
+			// Keep reading for the WebSocket close handshake.
+			continue
+		}
+
+		r.retryAfter = r.processor.ProcessReceivedMessage(ctx, &message)
+		if r.retryAfter.Defined && r.onThrottle != nil {
+			r.onThrottle()
 		}
 	}
 }
 
-func (r *wsReceiver) receiveMessage(msg *protobufs.ServerToAgent) error {
-	mt, bytes, err := r.conn.ReadMessage()
+func (r *wsReceiver) receiveMessage(ctx context.Context, msg *protobufs.ServerToAgent) error {
+	mt, bytes, err := r.conn.Read(ctx)
 	if err != nil {
 		return err
 	}
-	if mt != websocket.BinaryMessage {
+	if mt != websocket.MessageBinary {
 		return fmt.Errorf("unsupported message type: %v", mt)
 	}
 	err = internal.DecodeWSMessage(bytes, msg)
