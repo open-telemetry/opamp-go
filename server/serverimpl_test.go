@@ -524,6 +524,32 @@ func TestServerReceiveSendErrorMessage(t *testing.T) {
 	assert.NotNil(t, errInfo.err)
 }
 
+func TestServerUnexpectedCloseCallsOnReadMessageError(t *testing.T) {
+	var readErr atomic.Value
+	callbacks := types.Callbacks{
+		OnConnecting: func(request *http.Request) types.ConnectionResponse {
+			return types.ConnectionResponse{Accept: true, ConnectionCallbacks: types.ConnectionCallbacks{
+				OnReadMessageError: func(conn types.Connection, mt int, msgByte []byte, err error) {
+					readErr.Store(err)
+				},
+			}}
+		},
+	}
+
+	settings := &StartSettings{Settings: Settings{Callbacks: callbacks}}
+	srv := startServer(t, settings)
+	defer srv.Stop(context.Background())
+
+	conn, _, err := dialClient(settings)
+	require.NoError(t, err)
+
+	// Close with a status other than normal closure: the Server must report it.
+	_ = conn.Conn.Close(websocket.StatusGoingAway, "going away")
+
+	eventually(t, func() bool { return readErr.Load() != nil })
+	assert.Equal(t, websocket.StatusGoingAway, websocket.CloseStatus(readErr.Load().(error)))
+}
+
 func TestServerWebSocketRequestMessageSizeLimit(t *testing.T) {
 	var onMessageCalled atomic.Bool
 	var onReadMessageErrorCalled atomic.Bool
