@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v4"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -1355,6 +1356,7 @@ func TestWSClientUnavailable(t *testing.T) {
 		stop  bool
 	}{
 		{name: "reconnect", delay: 200 * time.Millisecond},
+		{name: "zero delay"},
 		{name: "stop", delay: time.Minute, stop: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1401,7 +1403,7 @@ func TestWSClientUnavailable(t *testing.T) {
 				assert.NoError(t, client.Stop(ctx))
 			})
 			t.Cleanup(stop)
-			policy := &mockBackoffPolicy{interval: time.Second}
+			policy := &mockBackoffPolicy{interval: time.Minute}
 			startClient(t, types.StartSettings{
 				OpAMPServerURL: "ws://" + srv.Endpoint,
 				BackoffPolicy:  func() types.BackoffPolicy { return policy },
@@ -1425,4 +1427,54 @@ func TestWSClientUnavailable(t *testing.T) {
 			assert.GreaterOrEqual(t, reconnected.Sub(*closed), tt.delay)
 		})
 	}
+}
+
+func TestWSClientUnavailableWithoutRetryInfo(t *testing.T) {
+	srv := internal.StartMockServer(t)
+	t.Cleanup(srv.Close)
+
+	connectedAt := make(chan time.Time, 10)
+	srv.SetOnConnect(func(*http.Request) { connectedAt <- time.Now() })
+	var messages atomic.Int32
+	srv.SetOnMessage(func(msg *protobufs.AgentToServer) *protobufs.ServerToAgent {
+		if msg.GetAgentDisconnect() != nil {
+			return nil
+		}
+		if messages.Add(1) == 3 {
+			// A normal response resets the backoff. Request another message to respond to.
+			return &protobufs.ServerToAgent{Flags: uint64(protobufs.ServerToAgentFlags_ServerToAgentFlags_ReportFullState)}
+		}
+		return &protobufs.ServerToAgent{ErrorResponse: &protobufs.ServerErrorResponse{
+			Type: protobufs.ServerErrorResponseType_ServerErrorResponseType_Unavailable,
+		}}
+	})
+
+	const initialInterval = 50 * time.Millisecond
+	client := NewWebSocket(nil)
+	startClient(t, types.StartSettings{
+		OpAMPServerURL: "ws://" + srv.Endpoint,
+		BackoffPolicy: func() types.BackoffPolicy {
+			return backoff.NewExponentialBackOff(
+				backoff.WithInitialInterval(initialInterval),
+				backoff.WithRandomizationFactor(0),
+				backoff.WithMultiplier(4),
+			)
+		},
+	}, client)
+	t.Cleanup(func() { assert.NoError(t, client.Stop(context.Background())) })
+
+	require.Eventually(t, func() bool { return len(connectedAt) >= 4 }, 5*time.Second, 10*time.Millisecond)
+	var delays []time.Duration
+	previous := <-connectedAt
+	for range 3 {
+		connected := <-connectedAt
+		delays = append(delays, connected.Sub(previous))
+		previous = connected
+	}
+	assert.GreaterOrEqual(t, delays[0], initialInterval)
+	// Consecutive UNAVAILABLE responses increase the delay.
+	assert.GreaterOrEqual(t, delays[1], 4*initialInterval)
+	// The normal response resets the delay, which would otherwise be 16*initialInterval.
+	assert.GreaterOrEqual(t, delays[2], initialInterval)
+	assert.Less(t, delays[2], 16*initialInterval)
 }

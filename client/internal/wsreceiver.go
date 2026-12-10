@@ -12,6 +12,13 @@ import (
 	"github.com/open-telemetry/opamp-go/protobufs"
 )
 
+// Throttle describes the UNAVAILABLE response that ended a WebSocket session.
+type Throttle struct {
+	RetryAfter internal.OptionalDuration
+	// FirstResponse is true if it was the first on the connection, so backoff continues.
+	FirstResponse bool
+}
+
 // wsReceiver implements the WebSocket client's receiving portion of OpAMP protocol.
 type wsReceiver struct {
 	conn      *websocket.Conn
@@ -24,7 +31,7 @@ type wsReceiver struct {
 	stopped chan struct{}
 
 	onThrottle func()
-	retryAfter internal.OptionalDuration
+	throttle   *Throttle
 }
 
 // NewWSReceiver creates a new Receiver that uses WebSocket to receive
@@ -62,9 +69,9 @@ func (r *wsReceiver) IsStopped() <-chan struct{} {
 	return r.stopped
 }
 
-// RetryAfter must be called after IsStopped is closed.
-func (r *wsReceiver) RetryAfter() time.Duration {
-	return r.retryAfter.Duration
+// Throttle must be called after IsStopped is closed.
+func (r *wsReceiver) Throttle() *Throttle {
+	return r.throttle
 }
 
 // ReceiverLoop runs the receiver loop.
@@ -76,6 +83,8 @@ func (r *wsReceiver) ReceiverLoop(ctx context.Context) {
 	}
 
 	defer func() { close(r.stopped) }()
+
+	firstResponse := true
 
 	for {
 		select {
@@ -101,15 +110,19 @@ func (r *wsReceiver) ReceiverLoop(ctx context.Context) {
 					}
 					return
 				}
-				if r.retryAfter.Defined {
+				if r.throttle != nil {
 					// Keep reading for the WebSocket close handshake.
 					continue
 				}
 
-				r.retryAfter = r.processor.ProcessReceivedMessage(ctx, res.message)
-				if r.retryAfter.Defined && r.onThrottle != nil {
-					r.onThrottle()
+				retryAfter, unavailable := r.processor.ProcessReceivedMessage(ctx, res.message)
+				if unavailable {
+					r.throttle = &Throttle{RetryAfter: retryAfter, FirstResponse: firstResponse}
+					if r.onThrottle != nil {
+						r.onThrottle()
+					}
 				}
+				firstResponse = false
 			}
 		}
 	}

@@ -62,8 +62,8 @@ func newReceivedProcessor(
 // ProcessReceivedMessage is the entry point into the processing routine. It examines
 // the received message and performs any processing necessary based on what fields are set.
 // This function will call any relevant callbacks.
-// It returns the retry delay supplied in a processed UNAVAILABLE response.
-func (r *receivedProcessor) ProcessReceivedMessage(ctx context.Context, msg *protobufs.ServerToAgent) (retryAfter internal.OptionalDuration) {
+// It reports whether the server is unavailable and any retry delay it supplied.
+func (r *receivedProcessor) ProcessReceivedMessage(ctx context.Context, msg *protobufs.ServerToAgent) (retryAfter internal.OptionalDuration, unavailable bool) {
 	// Note that anytime we add a new command capabilities we need to add a check here.
 	// This is because we want to ignore commands that the agent does not have the capability
 	// to process.
@@ -71,7 +71,7 @@ func (r *receivedProcessor) ProcessReceivedMessage(ctx context.Context, msg *pro
 		if r.hasCapability(protobufs.AgentCapabilities_AgentCapabilities_AcceptsRestartCommand) {
 			r.rcvCommand(ctx, msg.Command)
 			// If a command message exists, other messages will be ignored
-			return internal.OptionalDuration{}
+			return internal.OptionalDuration{}, false
 		} else {
 			r.logger.Debugf(ctx, "Ignoring Command, agent does not have AcceptsCommands capability")
 		}
@@ -345,20 +345,20 @@ func (r *receivedProcessor) rcvConnectionSettings(ctx context.Context, settings 
 	}
 }
 
-func (r *receivedProcessor) processErrorResponse(ctx context.Context, body *protobufs.ServerErrorResponse) (retryAfter internal.OptionalDuration) {
+func (r *receivedProcessor) processErrorResponse(ctx context.Context, body *protobufs.ServerErrorResponse) (retryAfter internal.OptionalDuration, unavailable bool) {
 	if body == nil {
-		return internal.OptionalDuration{}
+		return internal.OptionalDuration{}, false
 	}
 
-	if info := body.GetRetryInfo(); info != nil &&
-		body.GetType() == protobufs.ServerErrorResponseType_ServerErrorResponseType_Unavailable {
+	unavailable = body.GetType() == protobufs.ServerErrorResponseType_ServerErrorResponseType_Unavailable
+	if info := body.GetRetryInfo(); unavailable && info != nil {
 		retryAfter = internal.OptionalDuration{
 			Defined:  true,
 			Duration: time.Duration(min(info.GetRetryAfterNanoseconds(), math.MaxInt64)),
 		}
 	}
 	r.callbacks.OnError(ctx, body)
-	return retryAfter
+	return retryAfter, unavailable
 }
 
 func (r *receivedProcessor) rcvAgentIdentification(ctx context.Context, agentId *protobufs.AgentIdentification) error {
