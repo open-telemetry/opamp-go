@@ -72,8 +72,8 @@ go.opentelemetry.io/auto/sdk v1.2.2 h1:ErNn7NW2t1F9CFBLb9iyPMyLRbcEd07l5m/StCe9A
 go.opentelemetry.io/auto/sdk v1.2.2/go.mod h1:Ca3X8ec6gdTYjAirla//dnp05ECtQPfN4Ut74OJLVsQ=
 go.opentelemetry.io/collector/config/configopaque v1.73.0 h1:zobW8Bk/GbIZ75b7KNfNbhIxnJtHrZStM1/4QSkflIE=
 go.opentelemetry.io/collector/config/configopaque v1.73.0/go.mod h1:DiXH0qr9QvgrI5yG/S0qTjIG1RIv9+esnKJSBv1brrQ=
-go.opentelemetry.io/collector/config/configtls v1.72.0 h1:K9pCPNW5vS07zJhI9jY3fON5fa6PTRa4HmzLJWx1uPo=
-go.opentelemetry.io/collector/config/configtls v1.72.0/go.mod h1:QKzh1QlQhjfy20ay3RoefmL7GUf/I6OQdVOKaouU/kY=
+go.opentelemetry.io/collector/config/configtls v1.73.0 h1:Tgm5mmUydrrjxQddse4Xltxkzo7uRSP463JRYW/URGs=
+go.opentelemetry.io/collector/config/configtls v1.73.0/go.mod h1:RfvImY0cs7V0t2XDOWadDCkJUgiY9/VZLQEBXkhKMd8=
 go.opentelemetry.io/collector/confmap v1.73.0 h1:xUzv8YPwjf33wO0xe9i1tIOOZbhMBAp8dLR7ufWBFRg=
 go.opentelemetry.io/collector/confmap v1.73.0/go.mod h1:3/ybPd05ehg8TY2XAQCv3zLoFwyNPLu2FdZu4Xc31wk=
 go.opentelemetry.io/collector/featuregate v1.73.0 h1:bWcLFafHukeQREP8pxl7vYyC/SdbVmfEfo5d3Y9VS1k=
