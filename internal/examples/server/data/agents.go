@@ -186,7 +186,7 @@ type endpoint interface {
 	GetTls() *protobufs.TLSConnectionSettings
 }
 
-// hashEndpoint writes some shared attributes of the passed enpoint to the passed writer.
+// hashEndpoint writes some shared attributes of the passed endpoint to the passed writer.
 func hashEndpoint(w io.Writer, e endpoint) {
 	_, err := w.Write([]byte(e.GetDestinationEndpoint()))
 	if err != nil {

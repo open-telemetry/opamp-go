@@ -97,7 +97,7 @@ func (cfg flagConfig) verifyArgs() error {
 }
 
 // loadEnv will attempt to load config options from environment variables.
-// used to specifiy options when running the agent in a container.
+// used to specify options when running the agent in a container.
 func loadEnv(cfg *flagConfig) {
 	if s, ok := os.LookupEnv("AGENT_TYPE"); ok {
 		cfg.agentType = s
@@ -243,7 +243,7 @@ func runScale(ctx context.Context, cfg flagConfig) ([]*agent.Agent, error) {
 			opts = append(opts, agent.WithLogger(nopLogger))
 		}
 
-		// Only pass in id and logger assocaited with id when running more than one agent.
+		// Only pass in id and logger associated with id when running more than one agent.
 		if cfg.scaleCount > 1 {
 			id, err := uuid.NewV7()
 			if err != nil {

@@ -307,7 +307,7 @@ func TestWSPackageUpdatesInParallel(t *testing.T) {
 	cancel()
 }
 
-func TestRecieveMessage(t *testing.T) {
+func TestReceiveMessage(t *testing.T) {
 	tests := []struct {
 		name     string
 		server   func(t *testing.T) *httptest.Server
