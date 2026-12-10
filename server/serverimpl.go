@@ -57,11 +57,11 @@ var _ OpAMPServer = (*server)(nil)
 
 // innerHTTPHandler implements the http.Handler interface so it can be used by functions
 // that require the type (like Middleware) without exposing ServeHTTP directly on server.
-type innerHTTPHander struct {
+type innerHTTPHandler struct {
 	httpHandlerFunc http.HandlerFunc
 }
 
-func (i innerHTTPHander) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
+func (i innerHTTPHandler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	i.httpHandlerFunc(writer, request)
 }
 
@@ -109,7 +109,7 @@ func (s *server) Start(settings StartSettings) error {
 		path = defaultOpAMPPath
 	}
 
-	handler := innerHTTPHander{s.httpHandler}
+	handler := innerHTTPHandler{s.httpHandler}
 
 	if settings.HTTPMiddleware != nil {
 		mux.Handle(path, settings.HTTPMiddleware(handler))

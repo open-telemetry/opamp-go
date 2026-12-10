@@ -232,7 +232,7 @@ func (c *ClientCommon) IsStopping() bool {
 }
 
 // StartConnectAndRun initiates the connection with the Server and starts the
-// background goroutine that handles the communication unitl client is stopped.
+// background goroutine that handles the communication until client is stopped.
 func (c *ClientCommon) StartConnectAndRun(runner func(ctx context.Context)) {
 	// Create a cancellable context.
 	runCtx, runCancel := context.WithCancel(context.Background())
