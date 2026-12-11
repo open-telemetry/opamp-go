@@ -89,6 +89,12 @@ type Callbacks struct {
 	// to avoid blocking the OpAMPClient.
 	OnMessage func(ctx context.Context, msg *MessageData)
 
+	// OnOtherAgentMessage, if set, is called for a received ServerToAgent whose InstanceUid is
+	// set and differs from this client's own. Such a message is not processed as the client's
+	// own. It is meant for a proxy that sends AgentToServer for other agents with
+	// OpAMPClient.SendRawMessage. If nil, every message is processed as the client's own.
+	OnOtherAgentMessage func(ctx context.Context, msg *protobufs.ServerToAgent)
+
 	// OnOpampConnectionSettings is called when the Agent receives an OpAMP
 	// connection settings offer from the Server. Typically, the settings can specify
 	// authorization headers or TLS certificate, potentially also a different
