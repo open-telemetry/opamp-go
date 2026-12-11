@@ -19,9 +19,9 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/knadh/koanf"
 	"github.com/knadh/koanf/parsers/yaml"
 	"github.com/knadh/koanf/providers/rawbytes"
+	"github.com/knadh/koanf/v2"
 
 	"github.com/open-telemetry/opamp-go/client"
 	"github.com/open-telemetry/opamp-go/client/types"
@@ -350,7 +350,7 @@ func (agent *Agent) loadLocalConfig() {
 func (agent *Agent) composeEffectiveConfig() *protobufs.EffectiveConfig {
 	return &protobufs.EffectiveConfig{
 		ConfigMap: &protobufs.AgentConfigMap{
-			ConfigMap: map[string]*protobufs.AgentConfigFile{
+			ConfigMap: map[string]*protobufs.AgentConfigObject{
 				"": {Body: agent.effectiveConfig},
 			},
 		},
@@ -377,7 +377,7 @@ func (agent *Agent) initMeter(settings *protobufs.TelemetryConnectionSettings) e
 
 type agentConfigFileItem struct {
 	name string
-	file *protobufs.AgentConfigFile
+	file *protobufs.AgentConfigObject
 }
 
 type agentConfigFileSlice []agentConfigFileItem
@@ -616,7 +616,8 @@ func (agent *Agent) processCustomMessage(ctx context.Context, customMessage *pro
 		return
 	}
 
-	agent.logger.Debugf(ctx, "received custom message: capability=%s, type=%s, data=%s",
+	agent.logger.Debugf(
+		ctx, "received custom message: capability=%s, type=%s, data=%s",
 		customMessage.Capability,
 		customMessage.Type,
 		string(customMessage.Data),

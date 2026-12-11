@@ -13,8 +13,6 @@
     <img alt="Go Docs" height="28" src="https://godoc.org/github.com/open-telemetry/opamp-go?status.svg"></a>
   <a href="https://github.com/open-telemetry/opamp-go/actions/workflows/build-and-test.yml?query=branch%3Amain">
     <img alt="Build Status" src="https://img.shields.io/github/actions/workflow/status/open-telemetry/opamp-go/build-and-test.yml?branch%3Amain&style=for-the-badge"></a>
-  <a href="https://goreportcard.com/report/github.com/open-telemetry/opamp-go">
-    <img alt="Go Report Card" src="https://goreportcard.com/badge/github.com/open-telemetry/opamp-go?style=for-the-badge"></a>
   <a href="https://codecov.io/gh/open-telemetry/opamp-go/branch/main/">
     <img alt="Codecov Status" src="https://img.shields.io/codecov/c/github/open-telemetry/opamp-go?style=for-the-badge"></a>
   <a href="https://github.com/open-telemetry/opamp-go/releases">
@@ -48,7 +46,6 @@ For more information about the maintainer role, see the [community repository](h
 ### Approvers
 
 - [Evan Bradley](https://github.com/evan-bradley), Dynatrace
-- [Michel Laterman](https://github.com/michel-laterman), Elastic
 
 For more information about the approver role, see the [community repository](https://github.com/open-telemetry/community/blob/main/guides/contributor/membership.md#approver).
 
@@ -66,3 +63,10 @@ For more information about the emeritus role, see the [community repository](htt
 <a href="https://github.com/open-telemetry/opamp-go/graphs/contributors">
   <img alt="Repo contributors" src="https://contrib.rocks/image?repo=open-telemetry/opamp-go" />
 </a>
+
+### Emeritus
+
+- [Michel Laterman](https://github.com/michel-laterman), Approver
+
+For more information about the emeritus role, see the
+[community repository](https://github.com/open-telemetry/community/blob/main/guides/contributor/membership.md#emeritus-maintainerapprovertriager).

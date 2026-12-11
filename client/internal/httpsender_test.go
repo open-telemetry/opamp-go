@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/tls"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v4"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -193,6 +195,7 @@ func TestAddTLSConfig(t *testing.T) {
 		name              string
 		existingTransport http.RoundTripper
 		tlsConfig         *tls.Config
+		wantErr           bool
 		validateFunc      func(*testing.T, *HTTPSender)
 	}{
 		{
@@ -249,11 +252,10 @@ func TestAddTLSConfig(t *testing.T) {
 			name:              "non-*http.Transport",
 			existingTransport: &customTransport{},
 			tlsConfig:         tlsConfig,
+			wantErr:           true,
 			validateFunc: func(t *testing.T, sender *HTTPSender) {
-				transport, ok := sender.client.Transport.(*http.Transport)
-				assert.True(t, ok, "transport should be *http.Transport")
-				assert.NotNil(t, transport.TLSClientConfig)
-				assert.Equal(t, tlsConfig, transport.TLSClientConfig)
+				_, ok := sender.client.Transport.(*customTransport)
+				assert.True(t, ok, "custom transport should be left untouched on error")
 			},
 		},
 	}
@@ -263,7 +265,12 @@ func TestAddTLSConfig(t *testing.T) {
 			sender := newTestHTTPSender()
 			sender.client.Transport = tc.existingTransport
 
-			sender.AddTLSConfig(tc.tlsConfig)
+			err := sender.AddTLSConfig(tc.tlsConfig)
+			if tc.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
 
 			tc.validateFunc(t, sender)
 		})
@@ -985,6 +992,170 @@ func setupTestSender(_ *testing.T, url string) *HTTPSender {
 	return sender
 }
 
+// mockBackoffPolicy is a BackoffPolicy that returns a fixed interval and records
+// call count. Used in tests.
+type mockBackoffPolicy struct {
+	interval time.Duration
+	calls    atomic.Int64
+}
+
+func (p *mockBackoffPolicy) NextBackOff() time.Duration {
+	p.calls.Add(1)
+	return p.interval
+}
+
+// TestHTTPSenderUsesBackoffPolicy verifies that a custom BackoffPolicy is
+// consulted before every request attempt, including retries.
+func TestHTTPSenderUsesBackoffPolicy(t *testing.T) {
+	policy := &mockBackoffPolicy{interval: 0}
+
+	var requestCount atomic.Int64
+	srv := StartMockServer(t)
+	t.Cleanup(srv.Close)
+	srv.SetOnRequest(func(w http.ResponseWriter, r *http.Request) {
+		// Fail the first request to trigger one retry.
+		if requestCount.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		} else {
+			w.WriteHeader(http.StatusOK)
+		}
+	})
+
+	sender := setupTestSender(t, "http://"+srv.Endpoint)
+	sender.SetBackoffPolicy(func() types.BackoffPolicy { return policy })
+	sender.callbacks.SetDefaults()
+
+	resp, err := sender.sendRequestWithRetries(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	// Policy is called before each attempt: once before the 503 and once before the 200.
+	assert.GreaterOrEqual(t, policy.calls.Load(), int64(2))
+}
+
+// TestHTTPSenderBackoffPolicyNegativeInterval verifies that a BackoffPolicy
+// returning a negative value terminates the retry loop with an error instead of
+// retrying.
+func TestHTTPSenderBackoffPolicyNegativeInterval(t *testing.T) {
+	policy := &mockBackoffPolicy{interval: -1}
+
+	srv := StartMockServer(t)
+	t.Cleanup(srv.Close)
+	srv.SetOnRequest(func(w http.ResponseWriter, r *http.Request) {
+		// Always return 503 so the loop would keep retrying if not for the
+		// negative backoff.
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+
+	sender := setupTestSender(t, "http://"+srv.Endpoint)
+	sender.SetBackoffPolicy(func() types.BackoffPolicy { return policy })
+	sender.callbacks.SetDefaults()
+
+	_, err := sender.sendRequestWithRetries(context.Background())
+	// The loop must exit immediately with an error because the policy returned a
+	// negative interval.
+	require.Error(t, err)
+	assert.EqualError(t, err, "invalid backoff policy time")
+	assert.Equal(t, int64(1), policy.calls.Load())
+}
+
+// TestHTTPSenderCenkaltiBackoffWithCustomValues verifies that a cenkalti/backoff
+// *ExponentialBackOff configured with custom values satisfies BackoffPolicy and
+// that the custom intervals are actually respected during retries.
+func TestHTTPSenderCenkaltiBackoffWithCustomValues(t *testing.T) {
+	const initialInterval = 50 * time.Millisecond
+	b := backoff.NewExponentialBackOff(
+		backoff.WithInitialInterval(initialInterval),
+		backoff.WithRandomizationFactor(0), // deterministic intervals for assertions
+		backoff.WithMultiplier(2.0),
+		backoff.WithMaxInterval(500*time.Millisecond),
+		backoff.WithMaxElapsedTime(0), // retry indefinitely
+	)
+
+	var requestCount atomic.Int64
+	srv := StartMockServer(t)
+	t.Cleanup(srv.Close)
+	srv.SetOnRequest(func(w http.ResponseWriter, r *http.Request) {
+		if requestCount.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		} else {
+			w.WriteHeader(http.StatusOK)
+		}
+	})
+
+	sender := setupTestSender(t, "http://"+srv.Endpoint)
+	sender.SetBackoffPolicy(func() types.BackoffPolicy { return b })
+	sender.callbacks.SetDefaults()
+
+	start := time.Now()
+	resp, err := sender.sendRequestWithRetries(context.Background())
+	elapsed := time.Since(start)
+
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, int64(2), requestCount.Load())
+	// The retry waited for at least the configured initial interval.
+	assert.GreaterOrEqual(t, elapsed, initialInterval)
+}
+
+// TestHTTPSenderBackoffPolicyFuncFreshPerSequence verifies that the
+// BackoffPolicyFunc is invoked once per request sequence, so each sequence gets
+// a fresh policy instance rather than reusing an already advanced one.
+func TestHTTPSenderBackoffPolicyFuncFreshPerSequence(t *testing.T) {
+	var mu sync.Mutex
+	var policies []*mockBackoffPolicy
+	factory := func() types.BackoffPolicy {
+		mu.Lock()
+		defer mu.Unlock()
+		p := &mockBackoffPolicy{interval: 0}
+		policies = append(policies, p)
+		return p
+	}
+
+	var requestCount atomic.Int64
+	srv := StartMockServer(t)
+	t.Cleanup(srv.Close)
+	srv.SetOnRequest(func(w http.ResponseWriter, r *http.Request) {
+		// Fail the first attempt of each sequence to force one retry, then succeed.
+		if requestCount.Add(1)%2 == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		} else {
+			w.WriteHeader(http.StatusOK)
+		}
+	})
+
+	sender := setupTestSender(t, "http://"+srv.Endpoint)
+	sender.SetBackoffPolicy(factory)
+	sender.callbacks.SetDefaults()
+
+	// Run two independent request sequences. prepareRequest consumes the pending
+	// message, so queue a fresh one before each sequence.
+	for range 2 {
+		sender.NextMessage().Update(func(msg *protobufs.AgentToServer) {
+			msg.AgentDescription = &protobufs.AgentDescription{
+				IdentifyingAttributes: []*protobufs.KeyValue{{
+					Key: "service.name",
+					Value: &protobufs.AnyValue{
+						Value: &protobufs.AnyValue_StringValue{StringValue: "test-service"},
+					},
+				}},
+			}
+		})
+		resp, err := sender.sendRequestWithRetries(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	// The func must have been called once per sequence.
+	require.Len(t, policies, 2, "backoffFunc must be invoked once per request sequence")
+	// Each sequence must use a distinct, freshly created policy instance.
+	assert.NotSame(t, policies[0], policies[1], "each sequence must use a distinct policy instance")
+	// Each fresh policy must have been consulted during its own sequence.
+	assert.GreaterOrEqual(t, policies[0].calls.Load(), int64(1))
+	assert.GreaterOrEqual(t, policies[1].calls.Load(), int64(1))
+}
+
 func TestHTTPSenderOpAMPInstanceUIDHeader(t *testing.T) {
 	// Create instance UID
 	uidBytes := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
@@ -1015,4 +1186,68 @@ func TestHTTPSenderOpAMPInstanceUIDHeader(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	srv.Close()
+}
+
+// TestHTTPSenderHeaderFuncInvokedOnRetry verifies that HeaderFunc is invoked
+// for every HTTP request that is actually sent, including retries, so that
+// time-sensitive headers (for example short-lived auth tokens) are refreshed
+// per attempt instead of reusing the values from the first attempt.
+func TestHTTPSenderHeaderFuncInvokedOnRetry(t *testing.T) {
+	uidBytes := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	uid, err := uuid.FromBytes(uidBytes)
+	require.NoError(t, err)
+
+	var headerFuncCalls atomic.Int64
+	headerFunc := func(h http.Header) http.Header {
+		// Embed the call count in the header so the server can observe
+		// whether each attempt carried a freshly generated value.
+		h.Set("Authorization", fmt.Sprintf("Bearer token-%d", headerFuncCalls.Add(1)))
+		return h
+	}
+
+	var (
+		attempts     atomic.Int64
+		mu           sync.Mutex
+		authHeaders  []string
+		uidHeaders   []string
+		totalAttempt = int64(3)
+	)
+	srv := StartMockServer(t)
+	t.Cleanup(srv.Close)
+	srv.SetOnRequest(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+		uidHeaders = append(uidHeaders, r.Header.Get(headerOpAMPInstanceUID))
+		mu.Unlock()
+		// Fail with a retryable status until the last attempt.
+		if attempts.Add(1) < totalAttempt {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	sender := newTestHTTPSender()
+	sender.SetRequestHeader(nil, headerFunc)
+	sender.NextMessage().Update(func(msg *protobufs.AgentToServer) {
+		msg.InstanceUid = uidBytes
+	})
+	sender.callbacks = types.Callbacks{
+		OnConnect:       func(ctx context.Context) {},
+		OnConnectFailed: func(ctx context.Context, _ error) {},
+	}
+	sender.url = "http://" + srv.Endpoint
+
+	resp, err := sender.sendRequestWithRetries(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	require.Equal(t, totalAttempt, attempts.Load())
+	require.Equal(t, totalAttempt, headerFuncCalls.Load(), "HeaderFunc must be invoked once per attempt")
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"Bearer token-1", "Bearer token-2", "Bearer token-3"}, authHeaders)
+	require.Equal(t, []string{uid.String(), uid.String(), uid.String()}, uidHeaders)
 }

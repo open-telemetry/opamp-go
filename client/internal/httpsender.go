@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sync"
@@ -37,6 +38,10 @@ type requestWrapper struct {
 	*http.Request
 
 	bodyReader func() io.ReadCloser
+	// instanceUID is the value of the OpAMP instance UID header, if any.
+	// Headers are (re)built for every attempt in attemptRequest, so the
+	// UID has to be kept outside of http.Request.Header.
+	instanceUID string
 }
 
 func bodyReader(buf []byte) func() io.ReadCloser {
@@ -71,6 +76,10 @@ type HTTPSender struct {
 	// Processor to handle received messages.
 	receiveProcessor receivedProcessor
 
+	// backoffPolicy returns a fresh policy controlling the delay between
+	// request retry attempts for each request sequence.
+	backoffPolicy types.BackoffPolicyFunc
+
 	// HTTP response status codes that trigger a retry with backoff.
 	retryStatusCodes []int
 }
@@ -97,7 +106,7 @@ func NewHTTPSender(logger types.Logger) *HTTPSender {
 }
 
 // SetHTTPClient sets the HTTP client used to send OpAMP requests.
-// It must be called before Run, SetProxy, or AddTLSConfig.
+// It must be called before Run, SetProxy, SetDialContext, or AddTLSConfig.
 func (h *HTTPSender) SetHTTPClient(client *http.Client) {
 	h.client = client
 }
@@ -129,18 +138,44 @@ func (h *HTTPSender) SetProxy(proxy string, headers http.Header) error {
 		return url.InvalidHostError(proxy)
 	}
 
-	proxyTransport := &http.Transport{}
-	if h.client.Transport != nil {
-		transport, ok := h.client.Transport.(*http.Transport)
-		if !ok {
-			return fmt.Errorf("unable to coorce client transport as *http.Transport detected type is: %T", h.client.Transport)
-		}
-		proxyTransport = transport.Clone()
+	proxyTransport, err := h.cloneTransport()
+	if err != nil {
+		return err
 	}
 	proxyTransport.Proxy = http.ProxyURL(proxyURL)
 	proxyTransport.ProxyConnectHeader = headers
 	h.client.Transport = proxyTransport
 	return nil
+}
+
+// SetDialContext overrides how the underlying network connection is established,
+// e.g. to dial a Unix domain socket.
+// This method is not thread safe and must be called before h.client is used.
+func (h *HTTPSender) SetDialContext(dialContext func(ctx context.Context, network, addr string) (net.Conn, error)) error {
+	if dialContext == nil {
+		return nil
+	}
+	transport, err := h.cloneTransport()
+	if err != nil {
+		return err
+	}
+	transport.DialContext = dialContext
+	h.client.Transport = transport
+	return nil
+}
+
+// cloneTransport returns a copy of the client's transport suitable for modification,
+// or a fresh transport if none is set. It returns an error if the transport is not
+// an *http.Transport, since its settings could not be preserved.
+func (h *HTTPSender) cloneTransport() (*http.Transport, error) {
+	if h.client.Transport == nil {
+		return &http.Transport{}, nil
+	}
+	transport, ok := h.client.Transport.(*http.Transport)
+	if !ok {
+		return nil, fmt.Errorf("unable to coerce client transport as *http.Transport detected type is: %T", h.client.Transport)
+	}
+	return transport.Clone(), nil
 }
 
 // Run starts the processing loop that will perform the HTTP request/response.
@@ -255,15 +290,24 @@ func (h *HTTPSender) sendRequestWithRetries(ctx context.Context) (*http.Response
 	}
 
 	// Repeatedly try requests with a backoff strategy.
-	infiniteBackoff := backoff.NewExponentialBackOff()
-	// Make backoff run forever.
-	infiniteBackoff.MaxElapsedTime = 0
+	var bpolicy types.BackoffPolicy
+	if h.backoffPolicy != nil {
+		bpolicy = h.backoffPolicy()
+	} else {
+		b := backoff.NewExponentialBackOff()
+		b.MaxElapsedTime = 0
+		bpolicy = b
+	}
 
 	interval := time.Duration(0)
 
 	for {
 		timer := time.NewTimer(interval)
-		interval = infiniteBackoff.NextBackOff()
+		next := bpolicy.NextBackOff()
+		if next < 0 {
+			return nil, errors.New("invalid backoff policy time")
+		}
+		interval = next
 
 		select {
 		case <-timer.C:
@@ -293,6 +337,13 @@ func (h *HTTPSender) sendRequestWithRetries(ctx context.Context) (*http.Response
 // whether to retry or return.
 func (h *HTTPSender) attemptRequest(ctx context.Context, req *requestWrapper, currentInterval time.Duration) requestResult {
 	req.rewind(ctx)
+	// Rebuild the headers for every attempt so that HeaderFunc is invoked per
+	// request actually sent, allowing time-sensitive values such as short-lived
+	// auth tokens to be refreshed on retries.
+	req.Header = h.getHeader()
+	if req.instanceUID != "" {
+		req.Header.Set(headerOpAMPInstanceUID, req.instanceUID)
+	}
 
 	resp, err := h.client.Do(req.Request)
 	if err != nil {
@@ -395,14 +446,12 @@ func (h *HTTPSender) prepareRequest(ctx context.Context) (*requestWrapper, error
 	// 307/308 redirects (which preserve the request method).
 	r.GetBody = func() (io.ReadCloser, error) { return req.bodyReader(), nil }
 
-	req.Header = h.getHeader()
-
 	if msgToSend.InstanceUid != nil {
 		uid, err := uuid.FromBytes(msgToSend.InstanceUid)
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set(headerOpAMPInstanceUID, uid.String())
+		req.instanceUID = uid.String()
 	}
 
 	return &req, nil
@@ -490,19 +539,27 @@ func (h *HTTPSender) EnableCompression() {
 	h.compressionEnabled = true
 }
 
+// SetBackoffPolicy sets the factory that produces a fresh backoff policy for
+// each request retry sequence.
+func (h *HTTPSender) SetBackoffPolicy(p types.BackoffPolicyFunc) {
+	h.backoffPolicy = p
+}
+
 func (h *HTTPSender) SetMaxMessageSize(maxMessageSize int64) {
 	h.maxMessageSize = internal.ResolveMaxMessageSize(maxMessageSize)
 }
 
-func (h *HTTPSender) AddTLSConfig(config *tls.Config) {
-	if config != nil {
-		tlsTransport := &http.Transport{}
-		if h.client.Transport != nil {
-			if transport, ok := h.client.Transport.(*http.Transport); ok {
-				tlsTransport = transport.Clone()
-			}
-		}
-		tlsTransport.TLSClientConfig = config
-		h.client.Transport = tlsTransport
+// AddTLSConfig sets the TLS configuration on the client's transport.
+// This method is not thread safe and must be called before h.client is used.
+func (h *HTTPSender) AddTLSConfig(config *tls.Config) error {
+	if config == nil {
+		return nil
 	}
+	tlsTransport, err := h.cloneTransport()
+	if err != nil {
+		return err
+	}
+	tlsTransport.TLSClientConfig = config
+	h.client.Transport = tlsTransport
+	return nil
 }

@@ -6,11 +6,30 @@
     td {
         padding: 5px
     }
+    .config-table {
+        table-layout: fixed;
+        width: 100%;
+    }
+    .config-table > tbody > tr > td {
+        width: 50%;
+    }
+    .config-table pre {
+        white-space: pre-wrap;
+        word-break: break-word;
+        overflow: auto;
+        max-height: 500px;
+        border: 1px solid #ccc;
+        padding: 5px;
+    }
+    .config-table textarea {
+        width: 100%;
+        box-sizing: border-box;
+    }
 </style>
 
 <link rel="stylesheet"
-      href="//cdnjs.cloudflare.com/ajax/libs/highlight.js/11.1.0/styles/default.min.css">
-<script src="//cdnjs.cloudflare.com/ajax/libs/highlight.js/11.1.0/highlight.min.js"></script>
+      href="//cdnjs.cloudflare.com/ajax/libs/highlight.js/11.12.0/styles/default.min.css">
+<script src="//cdnjs.cloudflare.com/ajax/libs/highlight.js/11.12.0/highlight.min.js"></script>
 <script>hljs.highlightAll();</script>
 
 <hr/>
@@ -35,6 +54,9 @@
                 {{if .Status.Health.Healthy }}
                 <tr>
                     <td>Up since:</td><td>{{ .StartedAt }}</td>
+                </tr>
+                <tr>
+                    <td>Uptime:</td><td>{{ .Uptime }}</td>
                 </tr>
                 {{end}}
                 {{end}}
@@ -61,7 +83,7 @@
 <hr/>
 
 <h3>Configuration</h3>
-<table width="100%">
+<table class="config-table">
     <tr>
         <td valign="top">
             Current Effective Configuration:<br/>
@@ -71,7 +93,7 @@
             Additional Configuration:<br/>
             <form action="/save_config" method="post">
             <input type="hidden" name="instanceid" value="{{ .InstanceIdStr }}"/>
-            <textarea cols="40" rows="20" name="config">{{ .CustomInstanceConfig }}</textarea><br/>
+            <textarea rows="20" name="config">{{ .CustomInstanceConfig }}</textarea><br/>
              {{if .Status.RemoteConfigStatus }}
                 {{if .Status.RemoteConfigStatus.ErrorMessage }}
                 <span style="color:red">Failed: {{ .Status.RemoteConfigStatus.ErrorMessage }}</span><br/>

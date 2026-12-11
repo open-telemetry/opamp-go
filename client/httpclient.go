@@ -59,7 +59,13 @@ func (c *httpClient) Start(ctx context.Context, settings types.StartSettings) er
 	c.sender.SetRetryStatusCodes(settings.RetryStatusCodes)
 
 	// Add TLS configuration into httpClient
-	c.sender.AddTLSConfig(settings.TLSConfig)
+	if err := c.sender.AddTLSConfig(settings.TLSConfig); err != nil {
+		return err
+	}
+
+	if err := c.sender.SetDialContext(settings.DialContext); err != nil {
+		return err
+	}
 
 	if settings.EnableCompression {
 		c.sender.EnableCompression()
@@ -70,6 +76,8 @@ func (c *httpClient) Start(ctx context.Context, settings types.StartSettings) er
 			return err
 		}
 	}
+
+	c.sender.SetBackoffPolicy(settings.BackoffPolicy)
 
 	// Prepare the first message to send.
 	err := c.common.PrepareFirstMessage(ctx)

@@ -43,6 +43,9 @@ type Agent struct {
 	// The time when the agent has started. Valid only if Status.Health.Up==true
 	StartedAt time.Time
 
+	// The time when the agent last reported status.
+	LastSeenAt time.Time
+
 	// Effective config reported by the Agent.
 	EffectiveConfig string
 
@@ -86,6 +89,106 @@ func NewAgent(
 	return agent
 }
 
+func (agent *Agent) ServiceName() string {
+	return valueOrPlaceholder(agent.displayAttribute("service.name"))
+}
+
+func (agent *Agent) ServiceVersion() string {
+	return valueOrPlaceholder(agent.displayAttribute("service.version"))
+}
+
+func (agent *Agent) HealthStatus() string {
+	if agent.Status == nil || agent.Status.Health == nil {
+		return "Unknown"
+	}
+
+	if agent.Status.Health.Healthy {
+		return "Up"
+	}
+
+	return "Down"
+}
+
+func (agent *Agent) LastSeen() string {
+	if agent.LastSeenAt.IsZero() {
+		return ""
+	}
+
+	return agent.LastSeenAt.Format(time.RFC3339)
+}
+
+// Uptime returns how long the Agent has been up, computed from the start time
+// it reported in its health status. Valid only while the Agent is healthy.
+func (agent *Agent) Uptime() string {
+	if agent.StartedAt.IsZero() {
+		return ""
+	}
+
+	return time.Since(agent.StartedAt).Truncate(time.Second).String()
+}
+
+func (agent *Agent) displayAttribute(key string) string {
+	if agent.Status == nil || agent.Status.AgentDescription == nil {
+		return ""
+	}
+
+	for _, attr := range agent.Status.AgentDescription.IdentifyingAttributes {
+		if attr.Key == key {
+			return formatAnyValue(attr.Value)
+		}
+	}
+
+	for _, attr := range agent.Status.AgentDescription.NonIdentifyingAttributes {
+		if attr.Key == key {
+			return formatAnyValue(attr.Value)
+		}
+	}
+
+	return ""
+}
+
+func formatAnyValue(value *protobufs.AnyValue) string {
+	if value == nil {
+		return ""
+	}
+
+	switch v := value.GetValue().(type) {
+	case *protobufs.AnyValue_StringValue:
+		return v.StringValue
+	case *protobufs.AnyValue_BoolValue:
+		return fmt.Sprint(v.BoolValue)
+	case *protobufs.AnyValue_IntValue:
+		return fmt.Sprint(v.IntValue)
+	case *protobufs.AnyValue_DoubleValue:
+		return fmt.Sprint(v.DoubleValue)
+	case *protobufs.AnyValue_BytesValue:
+		return fmt.Sprintf("%x", v.BytesValue)
+	default:
+		// nil oneof (unset value) - return empty string rather than the proto text representation.
+		return ""
+	}
+}
+
+func valueOrPlaceholder(value string) string {
+	if value == "" {
+		return "Unknown"
+	}
+
+	return value
+}
+
+// cloneProto safely clones a proto message, returning nil if the input is nil
+// (avoiding the nil type assertion panic that proto.Clone(nil).(*T) would cause).
+func cloneProto[T any, PT interface {
+	proto.Message
+	*T
+}](m PT) PT {
+	if m == nil {
+		return nil
+	}
+	return proto.Clone(m).(PT)
+}
+
 // CloneReadonly returns a copy of the Agent that is safe to read.
 // Functions that modify the Agent should not be called on the cloned copy.
 func (agent *Agent) CloneReadonly() *Agent {
@@ -94,11 +197,12 @@ func (agent *Agent) CloneReadonly() *Agent {
 	return &Agent{
 		InstanceId:                  agent.InstanceId,
 		InstanceIdStr:               uuid.UUID(agent.InstanceId).String(),
-		Status:                      proto.Clone(agent.Status).(*protobufs.AgentToServer),
+		Status:                      cloneProto[protobufs.AgentToServer](agent.Status),
 		EffectiveConfig:             agent.EffectiveConfig,
 		CustomInstanceConfig:        agent.CustomInstanceConfig,
-		remoteConfig:                proto.Clone(agent.remoteConfig).(*protobufs.AgentRemoteConfig),
+		remoteConfig:                cloneProto[protobufs.AgentRemoteConfig](agent.remoteConfig),
 		StartedAt:                   agent.StartedAt,
+		LastSeenAt:                  agent.LastSeenAt,
 		ClientCert:                  agent.ClientCert,
 		ClientCertOfferError:        agent.ClientCertOfferError,
 		ClientCertSha256Fingerprint: agent.ClientCertSha256Fingerprint,
@@ -114,6 +218,7 @@ func (agent *Agent) UpdateStatus(
 	response *protobufs.ServerToAgent,
 ) {
 	agent.mux.Lock()
+	agent.LastSeenAt = time.Now().UTC()
 
 	agent.processStatusUpdate(statusMsg, response)
 
@@ -135,7 +240,8 @@ func (agent *Agent) UpdateStatus(
 }
 
 func (agent *Agent) processCustomMessage(statusMsg *protobufs.AgentToServer) {
-	formattedMessage := fmt.Sprintf("[%s] capability=%s, type=%s, data=%s",
+	formattedMessage := fmt.Sprintf(
+		"[%s] capability=%s, type=%s, data=%s",
 		time.Now().Format(time.DateTime),
 		statusMsg.CustomMessage.Capability,
 		statusMsg.CustomMessage.Type,
@@ -304,7 +410,7 @@ func (agent *Agent) processStatusUpdate(
 			// We need to recalculate the config.
 			configChanged = agent.calcRemoteConfig()
 			if agent.Status.RemoteConfigStatus != nil {
-				configChanged = configChanged || bytes.Equal(agent.Status.RemoteConfigStatus.LastRemoteConfigHash, agent.remoteConfig.ConfigHash)
+				configChanged = configChanged || !bytes.Equal(agent.Status.RemoteConfigStatus.LastRemoteConfigHash, agent.remoteConfig.ConfigHash)
 			}
 		}
 
@@ -377,13 +483,13 @@ func (agent *Agent) calcRemoteConfig() bool {
 
 	cfg := protobufs.AgentRemoteConfig{
 		Config: &protobufs.AgentConfigMap{
-			ConfigMap: map[string]*protobufs.AgentConfigFile{},
+			ConfigMap: map[string]*protobufs.AgentConfigObject{},
 		},
 	}
 
 	// Add the custom config for this particular Agent instance. Use empty
 	// string as the config file name.
-	cfg.Config.ConfigMap[""] = &protobufs.AgentConfigFile{
+	cfg.Config.ConfigMap[""] = &protobufs.AgentConfigObject{
 		Body: []byte(agent.CustomInstanceConfig),
 	}
 
@@ -435,7 +541,7 @@ func isEqualConfigSet(c1, c2 *protobufs.AgentConfigMap) bool {
 	return true
 }
 
-func isEqualConfigFile(f1, f2 *protobufs.AgentConfigFile) bool {
+func isEqualConfigFile(f1, f2 *protobufs.AgentConfigObject) bool {
 	if f1 == f2 {
 		return true
 	}
