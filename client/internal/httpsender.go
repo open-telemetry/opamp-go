@@ -511,6 +511,12 @@ func (h *HTTPSender) receiveResponse(ctx context.Context, resp *http.Response) b
 		return false
 	}
 
+	// Match SANs against the host that served this response: http.Client
+	// follows redirects, and resp.Request is the final request sent.
+	if h.attestation != nil && resp.Request != nil && resp.Request.URL != nil {
+		h.attestation.SetServerName(resp.Request.URL.Hostname())
+	}
+
 	var response protobufs.ServerToAgent
 	if err := unwrapServerToAgent(ctx, h.attestation, msgBytes, &response); err != nil {
 		// There is no connection to terminate: drop the response and

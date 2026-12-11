@@ -70,16 +70,17 @@ type attestationState struct {
 	firstSeen      bool
 	verified       *signing.VerifiedCertificate
 	pinnedChainPEM []byte
-	verifiedOnce   bool   // not cleared by Reset
+	acceptedOnce   bool   // a signed message was accepted; not cleared by Reset
 	lastUID        []byte // instance UID seen at the last recipient check
 	prevUID        []byte // UID before a change, until a message carries the new one
 }
 
-// HasVerified reports whether any signed message has verified.
-func (s *attestationState) HasVerified() bool {
+// HasAccepted reports whether any signed message was accepted: verified,
+// decoded, and addressed to this Agent.
+func (s *attestationState) HasAccepted() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.verifiedOnce
+	return s.acceptedOnce
 }
 
 // newAttestationState returns state with either a verifier or, for TOFU, an
@@ -109,11 +110,17 @@ func (s *attestationState) checkRecipientLocked(uid []byte) error {
 	return fmt.Errorf("%w: message for %x, Agent is %x", ErrInstanceUidMismatch, uid, cur)
 }
 
-// checkRecipient is checkRecipientLocked for callers not holding s.mu.
-func (s *attestationState) checkRecipient(uid []byte) error {
+// acceptRecipient checks the recipient of a verified message and, if it is
+// this Agent, records that a signed message was accepted. Only then does the
+// connection count as attested, which ends a WebSocket backoff sequence.
+func (s *attestationState) acceptRecipient(uid []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.checkRecipientLocked(uid)
+	if err := s.checkRecipientLocked(uid); err != nil {
+		return err
+	}
+	s.acceptedOnce = true
+	return nil
 }
 
 // Reset clears the handshake state so the next message must carry a trust
@@ -122,6 +129,20 @@ func (s *attestationState) checkRecipient(uid []byte) error {
 func (s *attestationState) Reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.firstSeen = false
+	s.verified = nil
+	s.pinnedChainPEM = nil
+}
+
+// SetServerName sets the host matched against the leaf's SANs, such as a
+// redirect target. A changed host clears the pinned chain.
+func (s *attestationState) SetServerName(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if name == s.serverName {
+		return
+	}
+	s.serverName = name
 	s.firstSeen = false
 	s.verified = nil
 	s.pinnedChainPEM = nil
@@ -207,7 +228,6 @@ func (s *attestationState) processEnvelope(ctx context.Context, envelope *protob
 	if err := s.verifier.Verify(ctx, envelope.Payload, envelope.Signature, s.verified); err != nil {
 		return nil, fmt.Errorf("client: verify signature: %w", err)
 	}
-	s.verifiedOnce = true
 	return envelope.Payload, nil
 }
 
@@ -287,7 +307,8 @@ func unwrapServerToAgent(ctx context.Context, state *attestationState, rawProto 
 	// heartbeat. A partial envelope falls through and is rejected below.
 	if len(envelope.Payload) == 0 && len(envelope.Signature) == 0 && envelope.TrustChainResponse == nil {
 		if err := proto.Unmarshal(rawProto, msg); err != nil {
-			return fmt.Errorf("client: decode unsigned ServerToAgent: %w", err)
+			// Not a heartbeat either, so it is an unsigned non-heartbeat.
+			return failAttestation(fmt.Errorf("%w: undecodable: %v", ErrUnsignedNonHeartbeat, err))
 		}
 		if internal.IsHeartbeatServerToAgent(msg) {
 			return nil
@@ -306,7 +327,7 @@ func unwrapServerToAgent(ctx context.Context, state *attestationState, rawProto 
 	if proto.Equal(msg, &protobufs.ServerToAgent{}) {
 		return failAttestation(ErrEmptyInnerServerToAgent)
 	}
-	if err := state.checkRecipient(msg.InstanceUid); err != nil {
+	if err := state.acceptRecipient(msg.InstanceUid); err != nil {
 		proto.Reset(msg)
 		return failAttestation(err)
 	}

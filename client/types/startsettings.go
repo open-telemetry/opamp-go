@@ -95,8 +95,10 @@ type StartSettings struct {
 	// signature verified. It MUST be set if and only if the capabilities
 	// include AgentCapabilities_RequiresPayloadTrustVerification.
 	//
-	// The leaf's SANs are matched against the host of OpAMPServerURL, even
-	// when DialContext connects elsewhere (for example a Unix socket).
+	// The leaf's SANs are matched against the host the client connected to:
+	// the host of OpAMPServerURL or, after the server redirects the client,
+	// the redirect target. DialContext does not change it, even when it
+	// connects elsewhere (for example a Unix socket).
 	//
 	// Use signing.FixedAnchor for a pre-configured trust anchor, or
 	// signing.TOFUAnchor for Trust On First Use enrollment. The client

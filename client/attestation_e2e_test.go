@@ -2,9 +2,15 @@ package client
 
 import (
 	"context"
+	"crypto/x509"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,6 +18,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/open-telemetry/opamp-go/client/types"
 	"github.com/open-telemetry/opamp-go/internal/testhelpers"
 	"github.com/open-telemetry/opamp-go/protobufs"
 	"github.com/open-telemetry/opamp-go/server"
@@ -176,6 +183,54 @@ func TestAttestationE2EHostnameMismatch(t *testing.T) {
 	}
 }
 
+// After a redirect, the leaf's SANs are matched against the redirect target,
+// the host the Agent actually connected to, on both transports.
+func TestAttestationE2ERedirectMatchesRedirectTarget(t *testing.T) {
+	tests := []struct {
+		name     string
+		leaf     signing.CertOptions
+		accepted bool
+	}{
+		{
+			name:     "leaf covers the redirect target",
+			leaf:     signing.CertOptions{IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}},
+			accepted: true,
+		},
+		{
+			name:     "leaf covers only the original host",
+			leaf:     signing.CertOptions{DNSNames: []string{"localhost"}},
+			accepted: false,
+		},
+	}
+	for _, tr := range transports {
+		for _, tt := range tests {
+			t.Run(tr.name+"/"+tt.name, func(t *testing.T) {
+				pki := newE2EPKI(t)
+				leaf, key, err := signing.GenerateLeaf(signing.AlgorithmECDSAP256SHA256, pki.ca, pki.caKey, tt.leaf)
+				require.NoError(t, err)
+				signer, err := signing.NewLocalSigner(key, []*x509.Certificate{leaf})
+				require.NoError(t, err)
+				srv := startE2EServer(t, testhelpers.GetAvailableLocalAddress(), e2eServerOpts{signer: signer})
+
+				// The client connects to localhost and is redirected to 127.0.0.1.
+				redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					http.Redirect(w, r, "http://"+srv.addr+"/v1/opamp", http.StatusTemporaryRedirect)
+				}))
+				t.Cleanup(redirector.Close)
+				c := startE2EClient(t, tr, strings.TrimPrefix(redirector.URL, "http://"), pki.fixedAnchor(t), attestedCaps)
+
+				if tt.accepted {
+					c.requireReceived(t, "server")
+					assert.Zero(t, c.logger.attestationFailures.Load())
+					return
+				}
+				require.Eventually(t, func() bool { return c.logger.attestationFailures.Load() >= 1 }, e2eTimeout, 10*time.Millisecond)
+				assert.False(t, c.received("server"))
+			})
+		}
+	}
+}
+
 // A leaf rotation mid-connection re-delivers the chain without reconnecting.
 func TestAttestationE2ERotationWithoutReconnect(t *testing.T) {
 	pki := newE2EPKI(t)
@@ -194,17 +249,27 @@ func TestAttestationE2ERotationWithoutReconnect(t *testing.T) {
 // A server whose signer fails drops the connection; the client backs off
 // instead of reconnecting in a tight loop.
 func TestAttestationE2ESignerFailureBacksOff(t *testing.T) {
-	pki := newE2EPKI(t)
-	srv := startE2EServer(t, testhelpers.GetAvailableLocalAddress(), e2eServerOpts{signer: failingSigner{}})
-	c := startE2EClient(t, transports[0], srv.addr, pki.fixedAnchor(t), attestedCaps)
+	for _, tr := range transports {
+		t.Run(tr.name, func(t *testing.T) {
+			pki := newE2EPKI(t)
+			srv := startE2EServer(t, testhelpers.GetAvailableLocalAddress(), e2eServerOpts{signer: failingSigner{}})
+			c := startE2EClient(t, tr, srv.addr, pki.fixedAnchor(t), attestedCaps)
 
-	require.Eventually(t, func() bool { return srv.connects.Load() >= 2 }, e2eTimeout, 10*time.Millisecond)
-	requireBackoff(t, srv.connects.Load, 2*time.Second, 20)
-	assert.False(t, c.received("server"))
-	srv.mu.Lock()
-	defer srv.mu.Unlock()
-	require.NotEmpty(t, srv.sendErrs)
-	assert.ErrorContains(t, srv.sendErrs[0], "signing backend unavailable")
+			// Over HTTP each poll is a connection, answered with 503, which
+			// the client retries with its BackoffPolicy rather than its
+			// 50ms polling interval.
+			require.Eventually(t, func() bool { return srv.connects.Load() >= 2 }, e2eTimeout, 10*time.Millisecond)
+			requireBackoff(t, srv.connects.Load, 2*time.Second, 20)
+			assert.False(t, c.received("server"))
+			if tr.name != "ws" {
+				return
+			}
+			srv.mu.Lock()
+			defer srv.mu.Unlock()
+			require.NotEmpty(t, srv.sendErrs)
+			assert.ErrorContains(t, srv.sendErrs[0], "signing backend unavailable")
+		})
+	}
 }
 
 // Over HTTP, no-op polls are answered with unsigned heartbeats, which the
@@ -265,4 +330,59 @@ func TestAttestationE2ESendBeforeNegotiation(t *testing.T) {
 	}
 	c.requireReceived(t, "server")
 	assert.False(t, c.received("early"))
+}
+
+// seqPolicy returns its intervals in order, then -1 (exhausted).
+type seqPolicy struct {
+	intervals []time.Duration
+	i         int
+}
+
+func (p *seqPolicy) NextBackOff() time.Duration {
+	if p.i >= len(p.intervals) {
+		return -1
+	}
+	d := p.intervals[p.i]
+	p.i++
+	return d
+}
+
+// When a finite policy runs out right after an attestation failure, the
+// delay it already scheduled is still honored before reconnecting.
+func TestAttestationE2EExhaustedPolicyHonorsScheduledDelay(t *testing.T) {
+	const delay = 300 * time.Millisecond
+	server := newE2EPKI(t)
+	other := newE2EPKI(t)
+
+	var mu sync.Mutex
+	var connects []time.Time
+	srv := startE2EServer(t, testhelpers.GetAvailableLocalAddress(), e2eServerOpts{
+		signer: server.signer,
+		onConnected: func(context.Context, servertypes.Connection) {
+			mu.Lock()
+			connects = append(connects, time.Now())
+			mu.Unlock()
+		},
+	})
+
+	c := NewWebSocket(nil)
+	caps := attestedCaps
+	require.NoError(t, c.SetCapabilities(&caps))
+	require.NoError(t, c.SetAgentDescription(createAgentDescr()))
+	require.NoError(t, c.Start(context.Background(), types.StartSettings{
+		OpAMPServerURL:       "ws://" + strings.Replace(srv.addr, "127.0.0.1", "localhost", 1) + "/v1/opamp",
+		InstanceUid:          genNewInstanceUid(t),
+		PayloadTrustProvider: other.fixedAnchor(t), // wrong anchor: every connection fails attestation
+		BackoffPolicy:        func() types.BackoffPolicy { return &seqPolicy{intervals: []time.Duration{delay}} },
+	}))
+	t.Cleanup(func() { _ = c.Stop(context.Background()) })
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(connects) >= 2
+	}, e2eTimeout, 10*time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.GreaterOrEqual(t, connects[1].Sub(connects[0]), delay)
 }

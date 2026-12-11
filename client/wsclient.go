@@ -332,17 +332,14 @@ func (c *wsClient) newBackoffPolicy() types.BackoffPolicy {
 
 // ensureConnected retries until connected, waiting delay first and bpolicy's
 // intervals between failures. On success it returns the next interval it
-// already drew from bpolicy; it returns an error if ctx is cancelled.
+// already drew from bpolicy. If the policy runs out, it still waits the
+// interval already scheduled, then returns an error; it also returns an error
+// if ctx is cancelled.
 func (c *wsClient) ensureConnected(ctx context.Context, bpolicy types.BackoffPolicy, delay time.Duration) (time.Duration, error) {
 	interval := delay
 
 	for {
 		next := bpolicy.NextBackOff()
-		if next < 0 {
-			err := errors.New("invalid backoff policy time")
-			c.lastInternalErr.Store(&err)
-			return 0, err
-		}
 		timer := time.NewTimer(interval)
 		interval = next
 
@@ -350,6 +347,12 @@ func (c *wsClient) ensureConnected(ctx context.Context, bpolicy types.BackoffPol
 		case <-timer.C:
 			{
 				if err := ctx.Err(); err != nil {
+					return 0, err
+				}
+				if next < 0 {
+					// Honor the scheduled delay before ending the sequence.
+					err := errors.New("invalid backoff policy time")
+					c.lastInternalErr.Store(&err)
 					return 0, err
 				}
 				if retryAfter, err := c.tryConnectOnce(ctx); err != nil {
@@ -400,8 +403,8 @@ func (c *wsClient) ensureConnected(ctx context.Context, bpolicy types.BackoffPol
 func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpolicy types.BackoffPolicy, delay time.Duration) (res cycleResult) {
 	next, err := c.ensureConnected(ctx, bpolicy, delay)
 	if err != nil {
-		// Can't connect, so can't move forward. This currently happens when we
-		// are being stopped.
+		// Can't connect, so can't move forward: we are being stopped, or the
+		// backoff policy ran out.
 		return
 	}
 	res.nextDelay = next
@@ -531,7 +534,8 @@ func (c *wsClient) runUntilStopped(ctx context.Context) {
 		res := c.runOneCycle(ctx, sendFirstMessage, bpolicy, delay)
 		failed := res.attestationFailed || res.connectionFailed
 		if res.attested || !failed {
-			// A server that attested ends any earlier failure streak.
+			// A server that attested ends any earlier failure streak. So
+			// does an exhausted policy, after its last interval.
 			bpolicy, delay = nil, 0
 		}
 		if failed {

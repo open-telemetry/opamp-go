@@ -474,8 +474,10 @@ func (s *server) handlePlainHTTPRequest(req *http.Request, w http.ResponseWriter
 			state := newConnectionSigningState(req.Context(), s.settings.PayloadSigner, tofu)
 			envelope, sigErr := state.signOutgoing(req.Context(), response)
 			if sigErr != nil {
+				// A signer outage is transient: 503 makes clients retry
+				// with their BackoffPolicy.
 				s.logger.Errorf(req.Context(), "Cannot sign HTTP response: %v", sigErr)
-				w.WriteHeader(http.StatusInternalServerError)
+				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
 			responseMessage = envelope

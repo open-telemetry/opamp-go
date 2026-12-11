@@ -313,7 +313,7 @@ func TestServerPlainHTTPAttestation(t *testing.T) {
 		})
 		settings := startAttestedServer(t, failing, echoUID)
 		resp, _ := postHTTP(t, settings, requiresBit)
-		assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+		assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
 	})
 
 	t.Run("agent without Requires bit", func(t *testing.T) {

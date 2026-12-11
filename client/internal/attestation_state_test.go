@@ -25,7 +25,10 @@ func TestProcessEnvelopeFirstMessageAndPinnedLeaf(t *testing.T) {
 	got, err := state.ProcessEnvelope(ctx, env)
 	require.NoError(t, err)
 	assert.Equal(t, env.Payload, got)
-	assert.True(t, state.HasVerified())
+	assert.False(t, state.HasAccepted(), "accepted only once the recipient is checked")
+	var msg protobufs.ServerToAgent
+	require.NoError(t, unwrapServerToAgent(ctx, state, mustMarshal(t, env), &msg))
+	assert.True(t, state.HasAccepted())
 
 	// Later messages need no chain: they verify against the pinned leaf.
 	_, err = state.ProcessEnvelope(ctx, signedMsg(t, s, testMsg, false))
@@ -77,7 +80,7 @@ func TestProcessEnvelopeFailures(t *testing.T) {
 			_, err := state.ProcessEnvelope(context.Background(), tc.env)
 			require.ErrorIs(t, err, tc.want)
 			assert.True(t, isAttestationFailure(err))
-			assert.False(t, state.HasVerified())
+			assert.False(t, state.HasAccepted())
 		})
 	}
 }
@@ -145,13 +148,13 @@ func TestProcessEnvelopeReset(t *testing.T) {
 	state := newAttestationState(pki.verifier(t), testHost, nil, testUID)
 	ctx := context.Background()
 
-	_, err := state.ProcessEnvelope(ctx, signedMsg(t, s, testMsg, true))
-	require.NoError(t, err)
+	var msg protobufs.ServerToAgent
+	require.NoError(t, unwrapServerToAgent(ctx, state, mustMarshal(t, signedMsg(t, s, testMsg, true)), &msg))
 	state.Reset()
 
-	_, err = state.ProcessEnvelope(ctx, signedMsg(t, s, testMsg, false))
+	_, err := state.ProcessEnvelope(ctx, signedMsg(t, s, testMsg, false))
 	require.ErrorIs(t, err, ErrMissingTrustChain)
-	assert.True(t, state.HasVerified(), "Reset keeps verifiedOnce")
+	assert.True(t, state.HasAccepted(), "Reset keeps acceptedOnce")
 
 	_, err = state.ProcessEnvelope(ctx, signedMsg(t, s, testMsg, true))
 	require.NoError(t, err)
@@ -388,10 +391,59 @@ func TestProcessEnvelopeIgnoresNonCertificatePEMBlocks(t *testing.T) {
 
 func TestUnwrapServerToAgentUndecodableUnsigned(t *testing.T) {
 	// error_response.error_message holding invalid UTF-8: an empty envelope,
-	// but not a valid ServerToAgent.
+	// but not a valid ServerToAgent, so not a heartbeat either.
 	raw := []byte{0x12, 0x03, 0x12, 0x01, 0xff}
 	var msg protobufs.ServerToAgent
 	err := unwrapServerToAgent(context.Background(), newAttestationState(nil, testHost, nil, testUID), raw, &msg)
-	require.Error(t, err)
-	assert.False(t, isAttestationFailure(err))
+	assert.ErrorIs(t, err, ErrUnsignedNonHeartbeat)
+	assert.True(t, isAttestationFailure(err))
+}
+
+// A changed server name, such as after an HTTP redirect, clears the pinned
+// chain, so the next chain is validated against the new host even when it is
+// unchanged.
+func TestAttestationStateSetServerNameRevalidates(t *testing.T) {
+	pki := newTestPKI(t)
+	s := pki.signer(t, testHost, "redirected.test")
+	cv := &countingVerifier{Verifier: pki.verifier(t)}
+	state := newAttestationState(cv, testHost, nil, testUID)
+	ctx := context.Background()
+
+	_, err := state.ProcessEnvelope(ctx, signedMsg(t, s, testMsg, true))
+	require.NoError(t, err)
+	require.Equal(t, 1, cv.validations)
+
+	// The same host keeps the pinned chain.
+	state.SetServerName(testHost)
+	_, err = state.ProcessEnvelope(ctx, signedMsg(t, s, testMsg, false))
+	require.NoError(t, err)
+
+	// A new host needs the chain again, and validates it even though it is
+	// the chain already pinned.
+	state.SetServerName("redirected.test")
+	_, err = state.ProcessEnvelope(ctx, signedMsg(t, s, testMsg, false))
+	assert.ErrorIs(t, err, ErrMissingTrustChain)
+	_, err = state.ProcessEnvelope(ctx, signedMsg(t, s, testMsg, true))
+	require.NoError(t, err)
+	assert.Equal(t, 2, cv.validations)
+
+	// A host the leaf does not cover fails, with the same chain.
+	state.SetServerName("unlisted.test")
+	_, err = state.ProcessEnvelope(ctx, signedMsg(t, s, testMsg, true))
+	assert.True(t, isAttestationFailure(err))
+	assert.Equal(t, 3, cv.validations)
+}
+
+// A correctly signed message addressed to another Agent fails attestation and
+// does not count as accepted, so it cannot end a WebSocket backoff sequence.
+func TestUnwrapServerToAgentOtherRecipientNotAccepted(t *testing.T) {
+	pki := newTestPKI(t)
+	state := newAttestationState(pki.verifier(t), testHost, nil, testUID)
+	other := &protobufs.ServerToAgent{InstanceUid: []byte("fedcba9876543210"), Flags: 1}
+
+	var msg protobufs.ServerToAgent
+	err := unwrapServerToAgent(context.Background(), state, mustMarshal(t, signedMsg(t, pki.signer(t), other, true)), &msg)
+	assert.ErrorIs(t, err, ErrInstanceUidMismatch)
+	assert.True(t, isAttestationFailure(err))
+	assert.False(t, state.HasAccepted())
 }

@@ -94,10 +94,10 @@ func (r *wsReceiver) WasAttestationFailure() bool {
 	return r.attestationFailure
 }
 
-// WasAttested reports whether any signed message verified on this
+// WasAttested reports whether any signed message was accepted on this
 // connection. Only valid after <-IsStopped() returns.
 func (r *wsReceiver) WasAttested() bool {
-	return r.attestation != nil && r.attestation.HasVerified()
+	return r.attestation != nil && r.attestation.HasAccepted()
 }
 
 // WasConnectionError reports whether the receiver stopped on an abnormal
