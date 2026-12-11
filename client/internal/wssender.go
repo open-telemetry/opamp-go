@@ -3,6 +3,7 @@ package internal
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -22,6 +23,7 @@ const (
 // WSSender implements the WebSocket client's sending portion of OpAMP protocol.
 type WSSender struct {
 	SenderCommon
+	writeMu        sync.Mutex // serializes all writes on conn and guards conn
 	conn           *websocket.Conn
 	logger         types.Logger
 	maxMessageSize int64
@@ -53,7 +55,9 @@ func NewSender(logger types.Logger) *WSSender {
 // Start the sender and send the first message that was set via NextMessage().Update()
 // earlier. To stop the WSSender cancel the ctx.
 func (s *WSSender) Start(ctx context.Context, conn *websocket.Conn) error {
+	s.writeMu.Lock()
 	s.conn = conn
+	s.writeMu.Unlock()
 	err := s.sendNextMessage(ctx)
 
 	// Run the sender in the background.
@@ -150,6 +154,9 @@ out:
 	}
 
 	s.heartbeatTimer.Stop()
+	s.writeMu.Lock()
+	s.conn = nil // SendRaw reports ErrNotConnected until the next connection
+	s.writeMu.Unlock()
 	close(s.stopped)
 }
 
@@ -170,8 +177,22 @@ func (s *WSSender) sendNextMessage(ctx context.Context) error {
 	return nil
 }
 
+// SendRaw writes msg as-is on the current connection. It does not touch NextMessage
+// (pending state, instance uid, capabilities, sequence number).
+func (s *WSSender) SendRaw(msg *protobufs.AgentToServer) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.conn == nil {
+		return types.ErrNotConnected
+	}
+	return internal.WriteWSMessage(s.conn, msg, s.maxMessageSize)
+}
+
 func (s *WSSender) sendMessage(ctx context.Context, msg *protobufs.AgentToServer) error {
-	if err := internal.WriteWSMessage(s.conn, msg, s.maxMessageSize); err != nil {
+	s.writeMu.Lock()
+	err := internal.WriteWSMessage(s.conn, msg, s.maxMessageSize)
+	s.writeMu.Unlock()
+	if err != nil {
 		s.logger.Errorf(ctx, "Cannot write WS message: %v", err)
 		return err
 	}

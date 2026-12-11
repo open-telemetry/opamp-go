@@ -143,6 +143,12 @@ type OpAMPClient interface {
 	// message is sent.
 	SendCustomMessage(message *protobufs.CustomMessage) (messageSendingChannel chan struct{}, err error)
 
+	// SendRawMessage writes msg to the server as-is on the current connection, from any
+	// goroutine. It does not use or change the client's own pending message, instance uid,
+	// capabilities or sequence number; the caller owns every field of msg. Calls are written
+	// in order. WebSocket only: the HTTP client returns types.ErrRawSendNotSupported.
+	SendRawMessage(ctx context.Context, msg *protobufs.AgentToServer) error
+
 	// SetAvailableComponents modifies the set of components that are available for configuration
 	// on the agent.
 	// If called before Start(), initializes the client state that will be sent to the server upon

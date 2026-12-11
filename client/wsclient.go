@@ -207,6 +207,14 @@ func (c *wsClient) SendCustomMessage(message *protobufs.CustomMessage) (messageS
 	return c.common.SendCustomMessage(message)
 }
 
+// SendRawMessage implements OpAMPClient.SendRawMessage.
+func (c *wsClient) SendRawMessage(ctx context.Context, msg *protobufs.AgentToServer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.sender.SendRaw(msg)
+}
+
 // SetAvailableComponents implements OpAMPClient.SetAvailableComponents
 func (c *wsClient) SetAvailableComponents(components *protobufs.AvailableComponents) error {
 	return c.common.SetAvailableComponents(components)

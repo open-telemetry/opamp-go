@@ -149,6 +149,11 @@ func (c *httpClient) SendCustomMessage(message *protobufs.CustomMessage) (messag
 	return c.common.SendCustomMessage(message)
 }
 
+// SendRawMessage implements OpAMPClient.SendRawMessage.
+func (c *httpClient) SendRawMessage(context.Context, *protobufs.AgentToServer) error {
+	return types.ErrRawSendNotSupported
+}
+
 // SetAvailableComponents implements OpAMPClient.SetAvailableComponents
 func (c *httpClient) SetAvailableComponents(components *protobufs.AvailableComponents) error {
 	return c.common.SetAvailableComponents(components)

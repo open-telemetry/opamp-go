@@ -64,6 +64,11 @@ func newReceivedProcessor(
 // This function will call any relevant callbacks.
 // It returns the retry delay supplied in a processed UNAVAILABLE response.
 func (r *receivedProcessor) ProcessReceivedMessage(ctx context.Context, msg *protobufs.ServerToAgent) (retryAfter internal.OptionalDuration) {
+	if cb := r.callbacks.OnOtherAgentMessage; cb != nil && len(msg.InstanceUid) > 0 &&
+		!bytes.Equal(msg.InstanceUid, r.sender.NextMessage().InstanceUid()) {
+		cb(ctx, msg)
+		return internal.OptionalDuration{}
+	}
 	// Note that anytime we add a new command capabilities we need to add a check here.
 	// This is because we want to ignore commands that the agent does not have the capability
 	// to process.
