@@ -49,9 +49,14 @@ func newConnectionSigningState(ctx context.Context, signer signing.Signer, tofu 
 }
 
 // signOutgoing wraps msg in a signed envelope, attaching trust_chain_response
-// on the first message and whenever the chain changes. It does not record
-// the delivery; see markDelivered.
+// on the first message and whenever the chain changes. Every signed message
+// advertises OffersPayloadTrustVerification, including pushes sent with
+// Send. It does not record the delivery; see markDelivered.
 func (s *connectionSigningState) signOutgoing(ctx context.Context, msg *protobufs.ServerToAgent) (*protobufs.SignedServerToAgent, error) {
+	if msg.Capabilities&uint64(protobufs.ServerCapabilities_ServerCapabilities_OffersPayloadTrustVerification) == 0 {
+		msg = proto.Clone(msg).(*protobufs.ServerToAgent)
+		msg.Capabilities = addOffersAttestationBit(msg.Capabilities)
+	}
 	payload, err := proto.Marshal(msg)
 	if err != nil {
 		return nil, fmt.Errorf("server: marshal inner ServerToAgent: %w", err)

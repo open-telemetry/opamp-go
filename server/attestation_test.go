@@ -27,7 +27,11 @@ const (
 	offersBit   = uint64(protobufs.ServerCapabilities_ServerCapabilities_OffersPayloadTrustVerification)
 )
 
-var attestMsg = &protobufs.ServerToAgent{InstanceUid: testInstanceUid, Flags: 1}
+var (
+	attestMsg = &protobufs.ServerToAgent{InstanceUid: testInstanceUid, Flags: 1}
+	// signedAttestMsg is attestMsg as signed: with the Offers bit.
+	signedAttestMsg = &protobufs.ServerToAgent{InstanceUid: testInstanceUid, Flags: 1, Capabilities: offersBit}
+)
 
 func TestSignOutgoingChainDelivery(t *testing.T) {
 	pki := newAttestPKI(t)
@@ -37,7 +41,8 @@ func TestSignOutgoingChainDelivery(t *testing.T) {
 
 	env, err := state.signOutgoing(ctx, attestMsg)
 	require.NoError(t, err)
-	assert.True(t, proto.Equal(attestMsg, pki.verifyEnvelope(t, env)))
+	assert.True(t, proto.Equal(signedAttestMsg, pki.verifyEnvelope(t, env)))
+	assert.Zero(t, attestMsg.Capabilities, "the caller's message is not modified")
 	assert.Equal(t, pki.caPEM, env.TrustChainResponse.TofuTrustAnchor)
 	state.markDelivered(env)
 
@@ -180,7 +185,7 @@ func TestWSConnectionSendAttested(t *testing.T) {
 	require.NoError(t, conn.Send(ctx, attestMsg))
 	var env protobufs.SignedServerToAgent
 	readWS(t, clientConn, &env)
-	assert.True(t, proto.Equal(attestMsg, pki.verifyEnvelope(t, &env)), "the rejected push never reached the wire")
+	assert.True(t, proto.Equal(signedAttestMsg, pki.verifyEnvelope(t, &env)), "the rejected push never reached the wire")
 }
 
 func TestWSConnectionChainSurvivesFailedWrite(t *testing.T) {
@@ -202,7 +207,7 @@ func TestWSConnectionChainSurvivesFailedWrite(t *testing.T) {
 	require.NoError(t, conn.Send(ctx, attestMsg))
 	var env protobufs.SignedServerToAgent
 	readWS(t, clientConn, &env)
-	assert.True(t, proto.Equal(attestMsg, pki.verifyEnvelope(t, &env)), "the first message on the wire carries the chain")
+	assert.True(t, proto.Equal(signedAttestMsg, pki.verifyEnvelope(t, &env)), "the first message on the wire carries the chain")
 }
 
 func TestWSConnectionSendWithoutSigner(t *testing.T) {
@@ -348,6 +353,35 @@ func TestServerWebSocketAttestation(t *testing.T) {
 		inner := pki.verifyEnvelope(t, &env)
 		assert.Equal(t, offersBit, inner.Capabilities&offersBit)
 		assert.Empty(t, env.TrustChainResponse.TofuTrustAnchor)
+	})
+
+	t.Run("push before the reply", func(t *testing.T) {
+		push := &protobufs.ServerToAgent{InstanceUid: testInstanceUid, Flags: 2}
+		pushErr := make(chan error, 1)
+		settings := &StartSettings{Settings: Settings{
+			PayloadSigner: pki.signer(t),
+			Callbacks: types.Callbacks{
+				OnConnecting: func(*http.Request) types.ConnectionResponse {
+					return types.ConnectionResponse{Accept: true, ConnectionCallbacks: types.ConnectionCallbacks{
+						OnMessage: func(ctx context.Context, conn types.Connection, _ *protobufs.AgentToServer) *protobufs.ServerToAgent {
+							pushErr <- conn.Send(ctx, push)
+							return nil
+						},
+					}}
+				},
+			},
+		}}
+		srv := startServer(t, settings)
+		t.Cleanup(func() { srv.Stop(context.Background()) })
+
+		var env protobufs.SignedServerToAgent
+		readWS(t, dialAndSend(t, settings, requiresBit), &env)
+		require.NoError(t, <-pushErr)
+		inner := pki.verifyEnvelope(t, &env)
+		assert.Equal(t, push.Flags, inner.Flags)
+		assert.Equal(t, offersBit, inner.Capabilities&offersBit, "the first signed message advertises Offers")
+		assert.NotEmpty(t, env.TrustChainResponse.CertificateChain)
+		assert.Zero(t, push.Capabilities, "the caller's message is not modified")
 	})
 
 	t.Run("TOFU response carries the anchor", func(t *testing.T) {
