@@ -1478,3 +1478,39 @@ func TestWSClientUnavailableWithoutRetryInfo(t *testing.T) {
 	assert.GreaterOrEqual(t, delays[2], initialInterval)
 	assert.Less(t, delays[2], 16*initialInterval)
 }
+
+func TestWSClientUnavailableBackoffPolicyExhausted(t *testing.T) {
+	srv := internal.StartMockServer(t)
+	t.Cleanup(srv.Close)
+
+	connectedAt := make(chan time.Time, 10)
+	srv.SetOnConnect(func(*http.Request) { connectedAt <- time.Now() })
+	srv.SetOnMessage(func(msg *protobufs.AgentToServer) *protobufs.ServerToAgent {
+		if msg.GetAgentDisconnect() != nil {
+			return nil
+		}
+		return &protobufs.ServerToAgent{ErrorResponse: &protobufs.ServerErrorResponse{
+			Type: protobufs.ServerErrorResponseType_ServerErrorResponseType_Unavailable,
+		}}
+	})
+
+	const interval = 100 * time.Millisecond
+	client := NewWebSocket(nil)
+	startClient(t, types.StartSettings{
+		OpAMPServerURL: "ws://" + srv.Endpoint,
+		BackoffPolicy: func() types.BackoffPolicy {
+			// Exhausted after the first backoff.
+			return backoff.WithMaxRetries(backoff.NewConstantBackOff(interval), 1)
+		},
+	}, client)
+	t.Cleanup(func() { assert.NoError(t, client.Stop(context.Background())) })
+
+	require.Eventually(t, func() bool { return len(connectedAt) >= 4 }, 5*time.Second, 10*time.Millisecond)
+	previous := <-connectedAt
+	for range 3 {
+		connected := <-connectedAt
+		// An exhausted policy starts a new retry sequence instead of reconnecting immediately.
+		assert.GreaterOrEqual(t, connected.Sub(previous), interval)
+		previous = connected
+	}
+}

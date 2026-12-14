@@ -160,6 +160,66 @@ func TestServerToAgentCommandExclusive(t *testing.T) {
 	}
 }
 
+func TestServerToAgentErrorResponse(t *testing.T) {
+	tests := []struct {
+		name        string
+		response    *protobufs.ServerErrorResponse
+		retryAfter  internal.OptionalDuration
+		unavailable bool
+	}{
+		{
+			name: "no error response",
+		},
+		{
+			name: "unavailable with retry info",
+			response: &protobufs.ServerErrorResponse{
+				Type: protobufs.ServerErrorResponseType_ServerErrorResponseType_Unavailable,
+				Details: &protobufs.ServerErrorResponse_RetryInfo{
+					RetryInfo: &protobufs.RetryInfo{RetryAfterNanoseconds: uint64(time.Second)},
+				},
+			},
+			retryAfter:  internal.OptionalDuration{Defined: true, Duration: time.Second},
+			unavailable: true,
+		},
+		{
+			name: "unavailable without retry info",
+			response: &protobufs.ServerErrorResponse{
+				Type: protobufs.ServerErrorResponseType_ServerErrorResponseType_Unavailable,
+			},
+			unavailable: true,
+		},
+		{
+			name: "bad request with retry info",
+			response: &protobufs.ServerErrorResponse{
+				Type: protobufs.ServerErrorResponseType_ServerErrorResponseType_BadRequest,
+				Details: &protobufs.ServerErrorResponse_RetryInfo{
+					RetryInfo: &protobufs.RetryInfo{RetryAfterNanoseconds: uint64(time.Second)},
+				},
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var received *protobufs.ServerErrorResponse
+			callbacks := types.Callbacks{
+				OnError: func(ctx context.Context, err *protobufs.ServerErrorResponse) {
+					received = err
+				},
+			}
+			callbacks.SetDefaults()
+			clientSyncedState := ClientSyncedState{}
+			receiver := NewWSReceiver(TestLogger{t}, callbacks, nil, nil, &clientSyncedState, nil, new(sync.Mutex), time.Second)
+			retryAfter, unavailable := receiver.processor.ProcessReceivedMessage(context.Background(), &protobufs.ServerToAgent{
+				ErrorResponse: test.response,
+			})
+			assert.Equal(t, test.retryAfter, retryAfter)
+			assert.Equal(t, test.unavailable, unavailable)
+			assert.Equal(t, test.response, received)
+		})
+	}
+}
+
 func TestDecodeMessage(t *testing.T) {
 	msgsToTest := []*protobufs.ServerToAgent{
 		{}, // Empty message
