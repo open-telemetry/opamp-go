@@ -7,6 +7,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -252,14 +253,19 @@ func TestNewLocalSignerRequiresExplicitCodeSigning(t *testing.T) {
 
 func TestNewLocalSignerRequiresDigitalSignatureKeyUsage(t *testing.T) {
 	root, rootKey := newTestCA(t, AlgorithmECDSAP256SHA256)
-	key, err := newKey(AlgorithmECDSAP256SHA256)
-	require.NoError(t, err)
-	leaf := issueCert(t, &x509.Certificate{
-		KeyUsage:    x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
-		DNSNames:    []string{testHost},
-	}, root, key.Public(), rootKey)
-	_, err = NewLocalSigner(key, []*x509.Certificate{leaf})
-	assert.ErrorIs(t, err, ErrChainValidation)
-	assert.ErrorContains(t, err, "does not permit digitalSignature")
+	for name, tmpl := range map[string]*x509.Certificate{
+		"keyEncipherment only":     {KeyUsage: x509.KeyUsageKeyEncipherment},
+		"empty KeyUsage extension": {ExtraExtensions: []pkix.Extension{emptyKeyUsage}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			key, err := newKey(AlgorithmECDSAP256SHA256)
+			require.NoError(t, err)
+			tmpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning}
+			tmpl.DNSNames = []string{testHost}
+			leaf := issueCert(t, tmpl, root, key.Public(), rootKey)
+			_, err = NewLocalSigner(key, []*x509.Certificate{leaf})
+			assert.ErrorIs(t, err, ErrChainValidation)
+			assert.ErrorContains(t, err, "does not permit digitalSignature")
+		})
+	}
 }

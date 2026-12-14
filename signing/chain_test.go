@@ -5,6 +5,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"net"
 	"testing"
 	"time"
@@ -193,21 +194,25 @@ func TestValidateChainLeafKeyUsage(t *testing.T) {
 	root, rootKey := newTestCA(t, AlgorithmECDSAP256SHA256)
 	for name, tc := range map[string]struct {
 		usage x509.KeyUsage
+		extra []pkix.Extension
 		ok    bool
 	}{
-		"no KeyUsage extension":             {0, true},
-		"digitalSignature":                  {x509.KeyUsageDigitalSignature, true},
-		"digitalSignature, keyEncipherment": {x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment, true},
-		"keyEncipherment only":              {x509.KeyUsageKeyEncipherment, false},
-		"contentCommitment only":            {x509.KeyUsageContentCommitment, false},
+		"no KeyUsage extension":             {0, nil, true},
+		"digitalSignature":                  {x509.KeyUsageDigitalSignature, nil, true},
+		"digitalSignature, keyEncipherment": {x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment, nil, true},
+		"keyEncipherment only":              {x509.KeyUsageKeyEncipherment, nil, false},
+		"contentCommitment only":            {x509.KeyUsageContentCommitment, nil, false},
+		// Present but with no bits set: crypto/x509 also parses it as 0.
+		"empty KeyUsage extension": {0, []pkix.Extension{emptyKeyUsage}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			key, err := newKey(AlgorithmECDSAP256SHA256)
 			require.NoError(t, err)
 			leaf := issueCert(t, &x509.Certificate{
-				KeyUsage:    tc.usage,
-				ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
-				DNSNames:    []string{testHost},
+				KeyUsage:        tc.usage,
+				ExtKeyUsage:     []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
+				DNSNames:        []string{testHost},
+				ExtraExtensions: tc.extra,
 			}, root, key.Public(), rootKey)
 			require.Equal(t, tc.usage, leaf.KeyUsage)
 			_, err = ValidateChain(t.Context(), ders(leaf), rootPool(root), time.Now(), testHost)
@@ -220,3 +225,7 @@ func TestValidateChainLeafKeyUsage(t *testing.T) {
 		})
 	}
 }
+
+// emptyKeyUsage is a KeyUsage extension with an empty bit string (DER 03 01
+// 00), which RFC 5280 forbids but crypto/x509 parses and verifies.
+var emptyKeyUsage = pkix.Extension{Id: oidKeyUsage, Critical: true, Value: []byte{0x03, 0x01, 0x00}}

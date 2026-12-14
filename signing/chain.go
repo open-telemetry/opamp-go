@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
+	"encoding/asn1"
 	"errors"
 	"fmt"
 	"slices"
@@ -119,11 +120,23 @@ func listsCodeSigning(cert *x509.Certificate) bool {
 	return slices.Contains(cert.ExtKeyUsage, x509.ExtKeyUsageCodeSigning)
 }
 
+// oidKeyUsage identifies the KeyUsage extension (RFC 5280, section 4.2.1.3).
+var oidKeyUsage = asn1.ObjectIdentifier{2, 5, 29, 15}
+
 // permitsDigitalSignature reports whether cert's KeyUsage allows verifying
-// signatures (RFC 5280, section 4.2.1.3). A certificate without the extension
-// is unrestricted. crypto/x509 does not check KeyUsage.
+// signatures (RFC 5280, section 4.2.1.3). Only a certificate without the
+// extension is unrestricted: crypto/x509 also reports an empty one as 0, and
+// does not check KeyUsage itself.
 func permitsDigitalSignature(cert *x509.Certificate) bool {
-	return cert.KeyUsage == 0 || cert.KeyUsage&x509.KeyUsageDigitalSignature != 0
+	if cert.KeyUsage != 0 {
+		return cert.KeyUsage&x509.KeyUsageDigitalSignature != 0
+	}
+	for _, ext := range cert.Extensions {
+		if ext.Id.Equal(oidKeyUsage) {
+			return false
+		}
+	}
+	return true
 }
 
 // verifyParsedChain validates a parsed chain (intermediates first, leaf
