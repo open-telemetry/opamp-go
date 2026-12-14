@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -64,6 +65,25 @@ func WriteWSMessage(ctx context.Context, conn *websocket.Conn, msg proto.Message
 		return fmt.Errorf("write message: %w", err)
 	}
 	return nil
+}
+
+// ReadWSMessage reads the next message from conn into buf, replacing its
+// contents, and returns the message type and the message bytes. The bytes
+// alias buf and are only valid until buf is modified.
+//
+// Reusing buf across messages avoids growing a new buffer for every message,
+// and keeps the number of reads per message, each of which costs a timer when
+// ctx can be cancelled, independent of the message size.
+func ReadWSMessage(ctx context.Context, conn *websocket.Conn, buf *bytes.Buffer) (websocket.MessageType, []byte, error) {
+	mt, r, err := conn.Reader(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	buf.Reset()
+	if _, err := buf.ReadFrom(r); err != nil {
+		return 0, nil, err
+	}
+	return mt, buf.Bytes(), nil
 }
 
 // WSReadLimit converts an OpAMP max message size (negative means unlimited)

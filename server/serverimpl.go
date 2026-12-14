@@ -279,13 +279,16 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 
 	sentCustomCapabilities := false
 
+	// readBuf is reused for the messages read from this connection.
+	var readBuf bytes.Buffer
+
 	// Loop until fail to read from the WebSocket connection.
 	for {
 		msgContext := context.Background() // reqContext is cancelled when the ServerHTTP method is returned, for WebSockets connections this happens before this loop even starts.
 		request := protobufs.AgentToServer{}
 
 		// Block until the next message can be read.
-		mt, msgBytes, err := readWSMessage(msgContext, wsConn)
+		mt, msgBytes, err := readWSMessage(msgContext, wsConn, &readBuf)
 		isBreak, err := func() (bool, error) {
 			if err != nil {
 				if !isUnexpectedCloseError(err) {
@@ -312,7 +315,8 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 		}()
 		if err != nil {
 			if websocket.CloseStatus(err) != websocket.StatusNormalClosure {
-				connectionCallbacks.OnReadMessageError(agentConn, mt, msgBytes, err)
+				// msgBytes aliases readBuf; the callback may keep it.
+				connectionCallbacks.OnReadMessageError(agentConn, mt, bytes.Clone(msgBytes), err)
 			}
 			if isBreak {
 				break
@@ -360,10 +364,19 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 	}
 }
 
-// readWSMessage reads the next message from wsConn. The message type is
-// returned as an int for OnReadMessageError; it is -1 when the read fails.
-func readWSMessage(ctx context.Context, wsConn *websocket.Conn) (int, []byte, error) {
-	mt, msgBytes, err := wsConn.Read(ctx)
+// maxRetainedReadBuf is the largest read buffer a WebSocket connection keeps
+// between messages. A larger buffer, grown for an occasional large message, is
+// released so that idle connections don't hold on to it.
+const maxRetainedReadBuf = 64 << 10
+
+// readWSMessage reads the next message from wsConn into buf. The message type
+// is returned as an int for OnReadMessageError; it is -1 when the read fails.
+// The returned bytes alias buf.
+func readWSMessage(ctx context.Context, wsConn *websocket.Conn, buf *bytes.Buffer) (int, []byte, error) {
+	if buf.Cap() > maxRetainedReadBuf {
+		*buf = bytes.Buffer{}
+	}
+	mt, msgBytes, err := internal.ReadWSMessage(ctx, wsConn, buf)
 	if err != nil {
 		return -1, nil, err
 	}
