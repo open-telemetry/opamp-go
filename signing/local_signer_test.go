@@ -249,3 +249,17 @@ func TestNewLocalSignerRequiresExplicitCodeSigning(t *testing.T) {
 	assert.ErrorIs(t, err, ErrChainValidation)
 	assert.ErrorContains(t, err, "does not list id-kp-codeSigning")
 }
+
+func TestNewLocalSignerRequiresDigitalSignatureKeyUsage(t *testing.T) {
+	root, rootKey := newTestCA(t, AlgorithmECDSAP256SHA256)
+	key, err := newKey(AlgorithmECDSAP256SHA256)
+	require.NoError(t, err)
+	leaf := issueCert(t, &x509.Certificate{
+		KeyUsage:    x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
+		DNSNames:    []string{testHost},
+	}, root, key.Public(), rootKey)
+	_, err = NewLocalSigner(key, []*x509.Certificate{leaf})
+	assert.ErrorIs(t, err, ErrChainValidation)
+	assert.ErrorContains(t, err, "does not permit digitalSignature")
+}

@@ -67,8 +67,9 @@ func (c *VerifiedCertificate) ValidAt(now time.Time) error {
 // trust_chain_response; the root is supplied via roots and MUST NOT appear
 // in it. The leaf MUST list the id-kp-codeSigning EKU explicitly, so TLS
 // server certificates cannot be repurposed; a leaf without the extension, or
-// with only anyExtendedKeyUsage, is rejected. Its SANs (dNSName or iPAddress)
-// must match dnsName, which MUST be non-empty. The root ending the path
+// with only anyExtendedKeyUsage, is rejected, as is one whose KeyUsage does
+// not permit digitalSignature. Its SANs (dNSName or iPAddress) must match
+// dnsName, which MUST be non-empty. The root ending the path
 // MUST NOT carry id-kp-serverAuth (ErrTrustAnchorServerAuth). Other RFC
 // 5280 checks are enforced by crypto/x509. Revocation is not checked; the
 // spec relies on short-lived signing certificates instead.
@@ -118,6 +119,13 @@ func listsCodeSigning(cert *x509.Certificate) bool {
 	return slices.Contains(cert.ExtKeyUsage, x509.ExtKeyUsageCodeSigning)
 }
 
+// permitsDigitalSignature reports whether cert's KeyUsage allows verifying
+// signatures (RFC 5280, section 4.2.1.3). A certificate without the extension
+// is unrestricted. crypto/x509 does not check KeyUsage.
+func permitsDigitalSignature(cert *x509.Certificate) bool {
+	return cert.KeyUsage == 0 || cert.KeyUsage&x509.KeyUsageDigitalSignature != 0
+}
+
 // verifyParsedChain validates a parsed chain (intermediates first, leaf
 // last) and returns the leaf.
 func verifyParsedChain(certs []*x509.Certificate, roots *x509.CertPool, now time.Time, dnsName string) (*x509.Certificate, error) {
@@ -146,6 +154,9 @@ func verifyParsedChain(certs []*x509.Certificate, roots *x509.CertPool, now time
 	}
 	if !listsCodeSigning(leaf) {
 		return nil, fmt.Errorf("%w: signing leaf does not list id-kp-codeSigning", ErrChainValidation)
+	}
+	if !permitsDigitalSignature(leaf) {
+		return nil, fmt.Errorf("%w: signing leaf KeyUsage does not permit digitalSignature", ErrChainValidation)
 	}
 
 	// Accept only a path that ends at a root without id-kp-serverAuth.

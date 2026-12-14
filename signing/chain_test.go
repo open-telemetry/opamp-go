@@ -186,3 +186,37 @@ func TestValidateChainRequiresExplicitCodeSigning(t *testing.T) {
 		})
 	}
 }
+
+// crypto/x509 checks EKU but not KeyUsage; a leaf whose KeyUsage extension
+// does not permit digitalSignature must not verify payload signatures.
+func TestValidateChainLeafKeyUsage(t *testing.T) {
+	root, rootKey := newTestCA(t, AlgorithmECDSAP256SHA256)
+	for name, tc := range map[string]struct {
+		usage x509.KeyUsage
+		ok    bool
+	}{
+		"no KeyUsage extension":             {0, true},
+		"digitalSignature":                  {x509.KeyUsageDigitalSignature, true},
+		"digitalSignature, keyEncipherment": {x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment, true},
+		"keyEncipherment only":              {x509.KeyUsageKeyEncipherment, false},
+		"contentCommitment only":            {x509.KeyUsageContentCommitment, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			key, err := newKey(AlgorithmECDSAP256SHA256)
+			require.NoError(t, err)
+			leaf := issueCert(t, &x509.Certificate{
+				KeyUsage:    tc.usage,
+				ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
+				DNSNames:    []string{testHost},
+			}, root, key.Public(), rootKey)
+			require.Equal(t, tc.usage, leaf.KeyUsage)
+			_, err = ValidateChain(t.Context(), ders(leaf), rootPool(root), time.Now(), testHost)
+			if tc.ok {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorIs(t, err, ErrChainValidation)
+			assert.ErrorContains(t, err, "does not permit digitalSignature")
+		})
+	}
+}
