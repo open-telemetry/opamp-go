@@ -59,14 +59,23 @@ func newReceivedProcessor(
 	}
 }
 
+// isOtherAgent reports whether a received message is for an agent that a proxy serves over
+// this client's connection. The client's own instance uid is never another agent's, and an
+// instance uid that the proxy does not claim is the client's own. That includes the uid the
+// client used before the Server assigned it a new one.
+func (r *receivedProcessor) isOtherAgent(instanceUid []byte) bool {
+	cb := r.callbacks
+	return cb.OnOtherAgentMessage != nil && cb.IsOtherAgent != nil && len(instanceUid) > 0 &&
+		!bytes.Equal(instanceUid, r.sender.NextMessage().InstanceUid()) && cb.IsOtherAgent(instanceUid)
+}
+
 // ProcessReceivedMessage is the entry point into the processing routine. It examines
 // the received message and performs any processing necessary based on what fields are set.
 // This function will call any relevant callbacks.
 // It returns the retry delay supplied in a processed UNAVAILABLE response.
 func (r *receivedProcessor) ProcessReceivedMessage(ctx context.Context, msg *protobufs.ServerToAgent) (retryAfter internal.OptionalDuration) {
-	if cb := r.callbacks.OnOtherAgentMessage; cb != nil && len(msg.InstanceUid) > 0 &&
-		!bytes.Equal(msg.InstanceUid, r.sender.NextMessage().InstanceUid()) {
-		cb(ctx, msg)
+	if r.isOtherAgent(msg.InstanceUid) {
+		r.callbacks.OnOtherAgentMessage(ctx, msg)
 		return internal.OptionalDuration{}
 	}
 	// Note that anytime we add a new command capabilities we need to add a check here.

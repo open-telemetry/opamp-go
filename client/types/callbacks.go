@@ -89,14 +89,22 @@ type Callbacks struct {
 	// to avoid blocking the OpAMPClient.
 	OnMessage func(ctx context.Context, msg *MessageData)
 
-	// OnOtherAgentMessage, if set, is called for a received ServerToAgent whose InstanceUid is
-	// set and differs from this client's own. Such a message is not processed as the client's
-	// own. It is meant for a proxy that sends AgentToServer for other agents with
-	// OpAMPClient.SendRawMessage. If nil, every message is processed as the client's own.
+	// IsOtherAgent and OnOtherAgentMessage let a proxy receive the messages for the agents
+	// it serves over this client's connection (see OpAMPClient.SendRawMessage). Both must be
+	// set: with either one nil, every received message is processed as the client's own.
+	// WebSocket only: the HTTP client ignores both.
 	//
-	// If the Server assigns this client a new instance uid (AgentIdentification), messages
-	// addressed to the new uid are processed as the client's own from then on, and a message
-	// still addressed to the previous uid is delivered to this callback.
+	// IsOtherAgent reports whether instanceUid belongs to an agent that the proxy serves. It
+	// is called for a received ServerToAgent whose InstanceUid is set and differs from the
+	// client's own, and it must return quickly. A message goes to OnOtherAgentMessage only
+	// when it returns true. Every other message is processed as the client's own, including
+	// one addressed to an instance uid that the client used before the Server assigned it a
+	// new one. A proxy should keep returning true for an agent that has just gone away, so
+	// that late messages for it are not processed as the client's own.
+	IsOtherAgent func(instanceUid []byte) bool
+
+	// OnOtherAgentMessage is called for a received ServerToAgent that IsOtherAgent claimed.
+	// Such a message is not processed as the client's own.
 	OnOtherAgentMessage func(ctx context.Context, msg *protobufs.ServerToAgent)
 
 	// OnOpampConnectionSettings is called when the Agent receives an OpAMP

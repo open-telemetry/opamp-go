@@ -212,7 +212,7 @@ func (c *wsClient) SendRawMessage(ctx context.Context, msg *protobufs.AgentToSer
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return c.sender.SendRaw(msg)
+	return c.sender.SendRaw(ctx, msg)
 }
 
 // SetAvailableComponents implements OpAMPClient.SetAvailableComponents

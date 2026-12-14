@@ -3,6 +3,7 @@ package internal
 import (
 	"context"
 	"errors"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -155,7 +156,7 @@ out:
 
 	s.heartbeatTimer.Stop()
 	s.writeMu.Lock()
-	s.conn = nil // SendRaw reports ErrNotConnected until the next connection
+	s.conn = nil // SendRaw reports ErrRawSendNotConnected until the next connection
 	s.writeMu.Unlock()
 	close(s.stopped)
 }
@@ -179,13 +180,28 @@ func (s *WSSender) sendNextMessage(ctx context.Context) error {
 
 // SendRaw writes msg as-is on the current connection. It does not touch NextMessage
 // (pending state, instance uid, capabilities, sequence number).
-func (s *WSSender) SendRaw(msg *protobufs.AgentToServer) error {
+//
+// A deadline on ctx bounds the write. A write that times out leaves the WebSocket unusable
+// for further writes, so the connection is closed and the client reconnects.
+func (s *WSSender) SendRaw(ctx context.Context, msg *protobufs.AgentToServer) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if s.conn == nil {
-		return types.ErrNotConnected
+		return types.ErrRawSendNotConnected
 	}
-	return internal.WriteWSMessage(s.conn, msg, s.maxMessageSize)
+	deadline, hasDeadline := ctx.Deadline()
+	if !hasDeadline {
+		return internal.WriteWSMessage(s.conn, msg, s.maxMessageSize)
+	}
+	_ = s.conn.SetWriteDeadline(deadline)
+	err := internal.WriteWSMessage(s.conn, msg, s.maxMessageSize)
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		_ = s.conn.Close()
+		return err
+	}
+	_ = s.conn.SetWriteDeadline(time.Time{})
+	return err
 }
 
 func (s *WSSender) sendMessage(ctx context.Context, msg *protobufs.AgentToServer) error {

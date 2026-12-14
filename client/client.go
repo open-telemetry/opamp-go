@@ -146,7 +146,15 @@ type OpAMPClient interface {
 	// SendRawMessage writes msg to the server as-is on the current connection, from any
 	// goroutine. It does not use or change the client's own pending message, instance uid,
 	// capabilities or sequence number; the caller owns every field of msg. Calls are written
-	// in order. WebSocket only: the HTTP client returns types.ErrRawSendNotSupported.
+	// in order. It is meant for a proxy that sends for other agents; their replies arrive in
+	// Callbacks.OnOtherAgentMessage.
+	//
+	// A deadline on ctx bounds the write. If the write times out, the connection is closed
+	// and the client reconnects. Without a deadline the call blocks for as long as the
+	// connection does, and the client's own messages wait behind it.
+	//
+	// WebSocket only: the HTTP client returns types.ErrRawSendNotSupported. It returns
+	// types.ErrRawSendNotConnected when there is no connection.
 	SendRawMessage(ctx context.Context, msg *protobufs.AgentToServer) error
 
 	// SetAvailableComponents modifies the set of components that are available for configuration

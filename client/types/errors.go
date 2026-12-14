@@ -17,8 +17,8 @@ var (
 	// ErrRawSendNotSupported is returned by SendRawMessage on transports that cannot send it (HTTP).
 	ErrRawSendNotSupported = errors.New("SendRawMessage is not supported by this client")
 
-	// ErrNotConnected is returned by SendRawMessage when there is no connection yet.
-	ErrNotConnected = errors.New("client is not connected")
+	// ErrRawSendNotConnected is returned by SendRawMessage when there is no connection.
+	ErrRawSendNotConnected = errors.New("SendRawMessage: client is not connected")
 
 	// ErrReportsAvailableComponentsNotSet is returned by SetAvailableComponents without the ReportsAvailableComponents capability set
 	ErrReportsAvailableComponentsNotSet = errors.New("ReportsAvailableComponents capability is not set")

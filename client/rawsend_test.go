@@ -1,14 +1,18 @@
 package client
 
 import (
+	"bytes"
 	"context"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/open-telemetry/opamp-go/client/internal"
 	"github.com/open-telemetry/opamp-go/client/types"
@@ -41,12 +45,24 @@ func rawMsg(uid byte, seq uint64, typ string) *protobufs.AgentToServer {
 	}
 }
 
+// serves returns an IsOtherAgent for a proxy that serves the agents with the given uids.
+func serves(uids ...[]byte) func([]byte) bool {
+	return func(uid []byte) bool {
+		for _, u := range uids {
+			if bytes.Equal(u, uid) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
 func TestSendRawMessageNotSupportedOnHTTP(t *testing.T) {
 	assert.ErrorIs(t, NewHTTP(nil).SendRawMessage(context.Background(), rawMsg(9, 1, "x")), types.ErrRawSendNotSupported)
 }
 
 func TestSendRawMessageBeforeConnect(t *testing.T) {
-	assert.ErrorIs(t, NewWebSocket(nil).SendRawMessage(context.Background(), rawMsg(9, 1, "x")), types.ErrNotConnected)
+	assert.ErrorIs(t, NewWebSocket(nil).SendRawMessage(context.Background(), rawMsg(9, 1, "x")), types.ErrRawSendNotConnected)
 }
 
 // Two raw sends back to back arrive in order and unmodified; the client's own state
@@ -181,6 +197,7 @@ func TestOnOtherAgentMessage(t *testing.T) {
 			}
 			mu.Unlock()
 		},
+		IsOtherAgent: serves(rawMsg(5, 0, "").InstanceUid),
 		OnOtherAgentMessage: func(_ context.Context, m *protobufs.ServerToAgent) {
 			mu.Lock()
 			others = append(others, m)
@@ -214,29 +231,41 @@ func TestOnOtherAgentMessage(t *testing.T) {
 	mu.Unlock()
 }
 
-// Without the callback, behaviour is unchanged: a message with another uid is processed as own.
-func TestOtherAgentMessageWithoutCallbackProcessedAsOwn(t *testing.T) {
-	srv := internal.StartMockServer(t)
-	cfg := &protobufs.AgentRemoteConfig{Config: &protobufs.AgentConfigMap{}, ConfigHash: []byte("h")}
-	srv.SetOnMessage(func(m *protobufs.AgentToServer) *protobufs.ServerToAgent {
-		if m.CustomMessage != nil {
-			return &protobufs.ServerToAgent{InstanceUid: m.InstanceUid, RemoteConfig: cfg}
-		}
-		return nil
-	})
-	var n int
-	var mu sync.Mutex
-	c := NewWebSocket(nil)
-	settings := types.StartSettings{OpAMPServerURL: "ws://" + srv.Endpoint, Callbacks: types.Callbacks{
-		OnMessage: func(_ context.Context, m *types.MessageData) { mu.Lock(); n++; mu.Unlock() },
-	}}
-	prepareClient(t, &settings, c)
-	caps := coreCapabilities | protobufs.AgentCapabilities_AgentCapabilities_AcceptsRemoteConfig
-	c.SetCapabilities(&caps)
-	require.NoError(t, c.Start(context.Background(), settings))
-	defer c.Stop(context.Background())
-	sendWhenConnected(t, c, rawMsg(5, 1, "foreign"))
-	eventually(t, func() bool { mu.Lock(); defer mu.Unlock(); return n >= 1 })
+// Unless both callbacks are set, behaviour is unchanged: a message with another uid is
+// processed as the client's own.
+func TestOtherAgentMessageWithoutBothCallbacksProcessedAsOwn(t *testing.T) {
+	never := func(context.Context, *protobufs.ServerToAgent) { t.Error("OnOtherAgentMessage called") }
+	for name, cb := range map[string]types.Callbacks{
+		"neither":                  {},
+		"only OnOtherAgentMessage": {OnOtherAgentMessage: never},
+		"only IsOtherAgent":        {IsOtherAgent: func([]byte) bool { return true }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := internal.StartMockServer(t)
+			cfg := &protobufs.AgentRemoteConfig{Config: &protobufs.AgentConfigMap{}, ConfigHash: []byte("h")}
+			srv.SetOnMessage(func(m *protobufs.AgentToServer) *protobufs.ServerToAgent {
+				if m.CustomMessage != nil {
+					return &protobufs.ServerToAgent{InstanceUid: m.InstanceUid, RemoteConfig: cfg}
+				}
+				return nil
+			})
+			var ownCfg atomic.Int64
+			cb.OnMessage = func(_ context.Context, m *types.MessageData) {
+				if m.RemoteConfig != nil {
+					ownCfg.Add(1)
+				}
+			}
+			c := NewWebSocket(nil)
+			settings := types.StartSettings{OpAMPServerURL: "ws://" + srv.Endpoint, Callbacks: cb}
+			prepareClient(t, &settings, c)
+			caps := coreCapabilities | protobufs.AgentCapabilities_AgentCapabilities_AcceptsRemoteConfig
+			require.NoError(t, c.SetCapabilities(&caps))
+			require.NoError(t, c.Start(context.Background(), settings))
+			defer c.Stop(context.Background())
+			sendWhenConnected(t, c, rawMsg(5, 1, "foreign"))
+			eventually(t, func() bool { return ownCfg.Load() == 1 })
+		})
+	}
 }
 
 func sendWhenConnected(t *testing.T, c OpAMPClient, m *protobufs.AgentToServer) {
@@ -251,102 +280,335 @@ func TestSendRawMessageAfterStopNotConnected(t *testing.T) {
 	require.NoError(t, c.Start(context.Background(), settings))
 	sendWhenConnected(t, c, rawMsg(3, 1, "x"))
 	require.NoError(t, c.Stop(context.Background()))
-	assert.ErrorIs(t, c.SendRawMessage(context.Background(), rawMsg(3, 2, "y")), types.ErrNotConnected)
+	assert.ErrorIs(t, c.SendRawMessage(context.Background(), rawMsg(3, 2, "y")), types.ErrRawSendNotConnected)
 }
 
-// When the Server assigns the client a new instance uid, messages addressed to the new uid
-// are processed as the client's own and are not routed to OnOtherAgentMessage.
-func TestOnOtherAgentMessageAfterAgentIdentification(t *testing.T) {
+// A ctx deadline bounds a raw write. When the Server stops reading, the write times out
+// and does not block the caller, the connection is closed, and the client reconnects.
+func TestSendRawMessageWriteDeadline(t *testing.T) {
+	srv := internal.StartMockServer(t)
+	stall := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(stall) }) }
+	defer release()
+	srv.SetOnMessage(func(m *protobufs.AgentToServer) *protobufs.ServerToAgent {
+		if m.CustomMessage != nil && m.CustomMessage.Type == "stall" {
+			<-stall // the Server stops reading this connection
+		}
+		return nil
+	})
+	c := NewWebSocket(nil)
+	settings := types.StartSettings{OpAMPServerURL: "ws://" + srv.Endpoint}
+	prepareClient(t, &settings, c)
+	require.NoError(t, c.Start(context.Background(), settings))
+	defer c.Stop(context.Background())
+	sendWhenConnected(t, c, rawMsg(5, 1, "stall"))
+
+	// Fill the socket buffers until a write cannot complete.
+	big := rawMsg(5, 2, "big")
+	big.CustomMessage.Data = make([]byte, 1<<20)
+	var err error
+	start := time.Now()
+	for i := 0; i < 200 && err == nil; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		err = c.SendRawMessage(ctx, big)
+		cancel()
+	}
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr)
+	assert.True(t, netErr.Timeout())
+	assert.Less(t, time.Since(start), 30*time.Second)
+
+	// The client reconnects, and raw sends work again.
+	release()
+	sendWhenConnected(t, c, rawMsg(5, 3, "after"))
+}
+
+// routed records where the client delivered what it received.
+type routed struct {
+	mu       sync.Mutex
+	others   []*protobufs.ServerToAgent
+	ownCfg   int
+	ownIdent int
+}
+
+// callbacks returns the callbacks of a proxy that serves the agents with the given uids.
+func (r *routed) callbacks(served ...[]byte) types.Callbacks {
+	return types.Callbacks{
+		OnMessage: func(_ context.Context, m *types.MessageData) {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if m.RemoteConfig != nil {
+				r.ownCfg++
+			}
+			if m.AgentIdentification != nil {
+				r.ownIdent++
+			}
+		},
+		IsOtherAgent: serves(served...),
+		OnOtherAgentMessage: func(_ context.Context, m *protobufs.ServerToAgent) {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			r.others = append(r.others, m)
+		},
+	}
+}
+
+func (r *routed) get() (others []*protobufs.ServerToAgent, ownCfg, ownIdent int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]*protobufs.ServerToAgent(nil), r.others...), r.ownCfg, r.ownIdent
+}
+
+func ownMsg(uid types.InstanceUid, typ string) *protobufs.AgentToServer {
+	return &protobufs.AgentToServer{
+		InstanceUid:   uid[:],
+		CustomMessage: &protobufs.CustomMessage{Capability: "probe", Type: typ},
+	}
+}
+
+func remoteConfig(hash string) *protobufs.AgentRemoteConfig {
+	return &protobufs.AgentRemoteConfig{Config: &protobufs.AgentConfigMap{}, ConfigHash: []byte(hash)}
+}
+
+// After the Server assigns the client a new instance uid, only messages for an agent that
+// the proxy serves go to OnOtherAgentMessage. Messages for the new uid, for the previous uid
+// and for a uid that nobody claims are the client's own.
+func TestOtherAgentRoutingAfterNewInstanceUid(t *testing.T) {
+	srv := internal.StartMockServer(t)
+	newUid := genNewInstanceUid(t)
+	servedUid := genNewInstanceUid(t)
+	unknownUid := genNewInstanceUid(t)
+	var oldUid types.InstanceUid
+	var nextReply atomic.Value // what the Server replies to the client's next message
+	nextReply.Store("")
+	var lastUid atomic.Value // instance uid of the client's latest message
+	srv.SetOnMessage(func(m *protobufs.AgentToServer) *protobufs.ServerToAgent {
+		lastUid.Store(m.InstanceUid)
+		switch kind := nextReply.Swap("").(string); kind {
+		case "assign": // addressed to the uid the Server knows, as the spec requires
+			return &protobufs.ServerToAgent{
+				InstanceUid:         m.InstanceUid,
+				AgentIdentification: &protobufs.AgentIdentification{NewInstanceUid: newUid[:]},
+			}
+		case "to-new":
+			return &protobufs.ServerToAgent{InstanceUid: newUid[:], RemoteConfig: remoteConfig(kind)}
+		case "to-old":
+			return &protobufs.ServerToAgent{InstanceUid: oldUid[:], RemoteConfig: remoteConfig(kind)}
+		case "to-unknown":
+			return &protobufs.ServerToAgent{InstanceUid: unknownUid[:], RemoteConfig: remoteConfig(kind)}
+		case "to-served":
+			return &protobufs.ServerToAgent{InstanceUid: servedUid[:], RemoteConfig: remoteConfig(kind)}
+		}
+		return &protobufs.ServerToAgent{InstanceUid: m.InstanceUid}
+	})
+
+	var r routed
+	c := NewWebSocket(nil)
+	settings := types.StartSettings{OpAMPServerURL: "ws://" + srv.Endpoint, Callbacks: r.callbacks(servedUid[:])}
+	prepareClient(t, &settings, c)
+	caps := coreCapabilities | protobufs.AgentCapabilities_AgentCapabilities_AcceptsRemoteConfig
+	require.NoError(t, c.SetCapabilities(&caps))
+	oldUid = settings.InstanceUid
+	require.NoError(t, c.Start(context.Background(), settings))
+	defer c.Stop(context.Background())
+	sentWith := func(uid types.InstanceUid) func() bool {
+		return func() bool {
+			b, ok := lastUid.Load().([]byte)
+			return ok && types.InstanceUid(b) == uid
+		}
+	}
+	// reply makes the Server answer the client's next message with the given reply.
+	reply := func(kind string) {
+		nextReply.Store(kind)
+		require.NoError(t, c.SetAgentDescription(createAgentDescr()))
+	}
+	ownCfgIs := func(n int) func() bool {
+		return func() bool { _, ownCfg, _ := r.get(); return ownCfg == n }
+	}
+	eventually(t, sentWith(oldUid))
+
+	reply("assign")
+	eventually(t, func() bool { _, _, ownIdent := r.get(); return ownIdent == 1 })
+	reply("to-new")
+	eventually(t, ownCfgIs(1))
+	eventually(t, sentWith(newUid)) // the client's own messages carry the new uid
+	reply("to-old")
+	eventually(t, ownCfgIs(2))
+	reply("to-unknown")
+	eventually(t, ownCfgIs(3))
+	others, _, _ := r.get()
+	assert.Empty(t, others, "only a message for a served agent goes to OnOtherAgentMessage")
+
+	reply("to-served")
+	eventually(t, func() bool { others, _, _ := r.get(); return len(others) == 1 })
+	others, ownCfg, _ := r.get()
+	assert.Equal(t, servedUid[:], others[0].InstanceUid)
+	assert.Equal(t, 3, ownCfg, "a message for a served agent must not be processed as own")
+}
+
+// The client sends two messages with its old uid before it has read the reply to the first.
+// The first reply assigns a new uid. The second reply is addressed to the old uid, as the
+// spec requires, and carries RemoteConfig for the client itself.
+func TestOwnReplyToPreviousUidAfterNewInstanceUid(t *testing.T) {
+	srv := internal.StartMockServer(t)
+	newUid := genNewInstanceUid(t)
+	gate := make(chan struct{})
+	got := make(chan string, 4)
+	srv.SetOnMessage(func(m *protobufs.AgentToServer) *protobufs.ServerToAgent {
+		if m.CustomMessage == nil {
+			return nil
+		}
+		got <- m.CustomMessage.Type
+		switch m.CustomMessage.Type {
+		case "m1":
+			<-gate // m2 is already in the socket buffer by now
+			return &protobufs.ServerToAgent{
+				InstanceUid:         m.InstanceUid,
+				AgentIdentification: &protobufs.AgentIdentification{NewInstanceUid: newUid[:]},
+			}
+		case "m2":
+			return &protobufs.ServerToAgent{InstanceUid: m.InstanceUid, RemoteConfig: remoteConfig("h")}
+		}
+		return nil
+	})
+
+	var r routed
+	c := NewWebSocket(nil)
+	settings := types.StartSettings{
+		OpAMPServerURL: "ws://" + srv.Endpoint,
+		Callbacks:      r.callbacks(rawMsg(5, 0, "").InstanceUid),
+	}
+	prepareClient(t, &settings, c)
+	caps := coreCapabilities | protobufs.AgentCapabilities_AgentCapabilities_AcceptsRemoteConfig
+	require.NoError(t, c.SetCapabilities(&caps))
+	oldUid := settings.InstanceUid
+	require.NoError(t, c.Start(context.Background(), settings))
+	defer c.Stop(context.Background())
+
+	// m1 and m2 are written with SendRawMessage and the client's own uid so that the timing
+	// is fixed. On the wire they are the same as the client's own messages.
+	sendWhenConnected(t, c, ownMsg(oldUid, "m1"))
+	require.Equal(t, "m1", <-got)
+	require.NoError(t, c.SendRawMessage(context.Background(), ownMsg(oldUid, "m2")))
+	close(gate)
+	require.Equal(t, "m2", <-got)
+
+	eventually(t, func() bool { others, ownCfg, _ := r.get(); return ownCfg+len(others) >= 1 })
+	others, ownCfg, ownIdent := r.get()
+	assert.Equal(t, 1, ownIdent, "the new uid is adopted")
+	assert.Equal(t, 1, ownCfg, "RemoteConfig for the client must be processed as own")
+	assert.Empty(t, others)
+}
+
+// The Server pushes the AgentIdentification and then also replies to the client's message.
+// Both are addressed to the old uid, and the reply arrives after the new uid is adopted.
+func TestOwnSecondReplyAfterNewInstanceUid(t *testing.T) {
+	srv := internal.StartMockServer(t)
+	newUid := genNewInstanceUid(t)
+	var conn atomic.Pointer[websocket.Conn]
+	srv.SetOnWSConnect(func(c *websocket.Conn) { conn.Store(c) })
+	srv.SetOnMessage(func(m *protobufs.AgentToServer) *protobufs.ServerToAgent {
+		if m.CustomMessage == nil || m.CustomMessage.Type != "m1" {
+			return nil
+		}
+		// The mock server writes its reply from this goroutine after the handler returns,
+		// so writing here first is safe.
+		b, err := proto.Marshal(&protobufs.ServerToAgent{
+			InstanceUid:         m.InstanceUid,
+			AgentIdentification: &protobufs.AgentIdentification{NewInstanceUid: newUid[:]},
+		})
+		require.NoError(t, err)
+		require.NoError(t, conn.Load().WriteMessage(websocket.BinaryMessage, append([]byte{0}, b...)))
+		return &protobufs.ServerToAgent{InstanceUid: m.InstanceUid, RemoteConfig: remoteConfig("h")}
+	})
+
+	var r routed
+	c := NewWebSocket(nil)
+	settings := types.StartSettings{
+		OpAMPServerURL: "ws://" + srv.Endpoint,
+		Callbacks:      r.callbacks(rawMsg(5, 0, "").InstanceUid),
+	}
+	prepareClient(t, &settings, c)
+	caps := coreCapabilities | protobufs.AgentCapabilities_AgentCapabilities_AcceptsRemoteConfig
+	require.NoError(t, c.SetCapabilities(&caps))
+	oldUid := settings.InstanceUid
+	require.NoError(t, c.Start(context.Background(), settings))
+	defer c.Stop(context.Background())
+
+	sendWhenConnected(t, c, ownMsg(oldUid, "m1"))
+	eventually(t, func() bool { _, ownCfg, ownIdent := r.get(); return ownIdent == 1 && ownCfg == 1 })
+	others, _, _ := r.get()
+	assert.Empty(t, others, "the reply to the client's own message must not go to OnOtherAgentMessage")
+}
+
+// A Server that addresses the AgentIdentification to the new uid does not follow the spec.
+// The client still adopts the new uid, and later messages for it are the client's own.
+func TestNewInstanceUidAddressedToNewUid(t *testing.T) {
 	testClients(t, func(t *testing.T, client OpAMPClient) {
 		srv := internal.StartMockServer(t)
-		cfg := &protobufs.AgentRemoteConfig{Config: &protobufs.AgentConfigMap{}, ConfigHash: []byte("h")}
 		newUid := genNewInstanceUid(t)
-		thirdUid := genNewInstanceUid(t)
-		var oldUid types.InstanceUid
-		var nextReply atomic.Value // what the Server replies to the client's next message
+		var nextReply atomic.Value
 		nextReply.Store("")
-		var lastUid atomic.Value // instance uid of the client's latest message
+		var lastUid atomic.Value
 		srv.SetOnMessage(func(m *protobufs.AgentToServer) *protobufs.ServerToAgent {
 			lastUid.Store(m.InstanceUid)
 			switch nextReply.Swap("") {
-			case "assign": // addressed to the uid the Server knows, as the spec requires
+			case "assign":
 				return &protobufs.ServerToAgent{
-					InstanceUid:         m.InstanceUid,
+					InstanceUid:         newUid[:],
 					AgentIdentification: &protobufs.AgentIdentification{NewInstanceUid: newUid[:]},
 				}
-			case "to-new":
-				return &protobufs.ServerToAgent{InstanceUid: newUid[:], RemoteConfig: cfg}
-			case "to-old":
-				return &protobufs.ServerToAgent{InstanceUid: oldUid[:], RemoteConfig: cfg}
-			case "to-third":
-				return &protobufs.ServerToAgent{InstanceUid: thirdUid[:], RemoteConfig: cfg}
+			case "cfg":
+				return &protobufs.ServerToAgent{InstanceUid: newUid[:], RemoteConfig: remoteConfig("h")}
 			}
-			return &protobufs.ServerToAgent{InstanceUid: m.InstanceUid}
+			return nil
 		})
-		var mu sync.Mutex
-		var others []*protobufs.ServerToAgent
-		var ownCfg, ownIdent int
-		settings := types.StartSettings{OpAMPServerURL: "ws://" + srv.Endpoint, Callbacks: types.Callbacks{
-			OnMessage: func(_ context.Context, m *types.MessageData) {
-				mu.Lock()
-				if m.RemoteConfig != nil {
-					ownCfg++
-				}
-				if m.AgentIdentification != nil {
-					ownIdent++
-				}
-				mu.Unlock()
-			},
-			OnOtherAgentMessage: func(_ context.Context, m *protobufs.ServerToAgent) {
-				mu.Lock()
-				others = append(others, m)
-				mu.Unlock()
-			},
-		}}
+
+		var r routed
+		settings := types.StartSettings{
+			OpAMPServerURL: "ws://" + srv.Endpoint,
+			Callbacks:      r.callbacks(rawMsg(5, 0, "").InstanceUid),
+		}
 		prepareClient(t, &settings, client)
 		caps := coreCapabilities | protobufs.AgentCapabilities_AgentCapabilities_AcceptsRemoteConfig
 		require.NoError(t, client.SetCapabilities(&caps))
-		oldUid = settings.InstanceUid
 		require.NoError(t, client.Start(context.Background(), settings))
 		defer client.Stop(context.Background())
-		sentWith := func(uid types.InstanceUid) func() bool {
-			return func() bool {
-				b, ok := lastUid.Load().([]byte)
-				return ok && types.InstanceUid(b) == uid
-			}
-		}
-		// reply makes the Server answer the client's next message with the given reply.
-		reply := func(kind string) {
-			nextReply.Store(kind)
-			require.NoError(t, client.SetAgentDescription(createAgentDescr()))
-		}
-		eventually(t, sentWith(oldUid))
+		eventually(t, func() bool { return lastUid.Load() != nil })
 
-		// The Server assigns a new uid. The message carrying it is the client's own.
-		reply("assign")
-		eventually(t, func() bool { mu.Lock(); defer mu.Unlock(); return ownIdent == 1 })
-		mu.Lock()
+		nextReply.Store("assign")
+		require.NoError(t, client.SetAgentDescription(createAgentDescr()))
+		eventually(t, func() bool { _, _, ownIdent := r.get(); return ownIdent == 1 })
+		nextReply.Store("cfg")
+		require.NoError(t, client.SetAgentDescription(createAgentDescr()))
+		eventually(t, func() bool { _, ownCfg, _ := r.get(); return ownCfg == 1 })
+		eventually(t, func() bool {
+			b, _ := lastUid.Load().([]byte)
+			return bytes.Equal(b, newUid[:])
+		})
+		others, _, _ := r.get()
 		assert.Empty(t, others)
-		mu.Unlock()
-
-		// A message addressed to the new uid is processed as own, not routed to the callback.
-		reply("to-new")
-		eventually(t, func() bool { mu.Lock(); defer mu.Unlock(); return ownCfg == 1 })
-		eventually(t, sentWith(newUid)) // the client's own messages carry the new uid
-		mu.Lock()
-		assert.Empty(t, others, "a message for the newly assigned uid must not go to OnOtherAgentMessage")
-		mu.Unlock()
-
-		// A message still addressed to the previous uid is no longer the client's own.
-		reply("to-old")
-		eventually(t, func() bool { mu.Lock(); defer mu.Unlock(); return len(others) == 1 })
-		// Neither is a message for any other uid.
-		reply("to-third")
-		eventually(t, func() bool { mu.Lock(); defer mu.Unlock(); return len(others) == 2 })
-		mu.Lock()
-		assert.Equal(t, oldUid[:], others[0].InstanceUid)
-		assert.Equal(t, thirdUid[:], others[1].InstanceUid)
-		assert.Equal(t, 1, ownCfg, "messages for other uids must not be processed as own")
-		mu.Unlock()
 	})
+}
+
+// The HTTP client cannot send for other agents, so it ignores IsOtherAgent and
+// OnOtherAgentMessage and processes every message as its own.
+func TestOtherAgentCallbacksIgnoredOnHTTP(t *testing.T) {
+	srv := internal.StartMockServer(t)
+	served := rawMsg(5, 0, "").InstanceUid
+	srv.SetOnMessage(func(m *protobufs.AgentToServer) *protobufs.ServerToAgent {
+		return &protobufs.ServerToAgent{InstanceUid: served, RemoteConfig: remoteConfig("h")}
+	})
+	var r routed
+	c := NewHTTP(nil)
+	settings := types.StartSettings{OpAMPServerURL: "http://" + srv.Endpoint, Callbacks: r.callbacks(served)}
+	prepareClient(t, &settings, c)
+	caps := coreCapabilities | protobufs.AgentCapabilities_AgentCapabilities_AcceptsRemoteConfig
+	require.NoError(t, c.SetCapabilities(&caps))
+	require.NoError(t, c.Start(context.Background(), settings))
+	defer c.Stop(context.Background())
+	eventually(t, func() bool { _, ownCfg, _ := r.get(); return ownCfg >= 1 })
+	others, _, _ := r.get()
+	assert.Empty(t, others)
 }
