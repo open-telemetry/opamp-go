@@ -96,15 +96,32 @@ type Callbacks struct {
 	//
 	// IsOtherAgent reports whether instanceUid belongs to an agent that the proxy serves. It
 	// is called for a received ServerToAgent whose InstanceUid is set and differs from the
-	// client's own, and it must return quickly. A message goes to OnOtherAgentMessage only
-	// when it returns true. Every other message is processed as the client's own, including
-	// one addressed to an instance uid that the client used before the Server assigned it a
-	// new one. A proxy should keep returning true for an agent that has just gone away, so
-	// that late messages for it are not processed as the client's own.
+	// client's own. It is called on the goroutine that receives messages and must return
+	// quickly. A message goes to OnOtherAgentMessage only when it returns true.
+	//
+	// Every other message is processed as the client's own, as it is without these
+	// callbacks. That includes a message without an instance uid, and a message addressed to
+	// an instance uid that the client used before the Server assigned it a new one. So
+	// IsOtherAgent must be exact:
+	//   - It must return true only for agents that the proxy serves. A message that it
+	//     claims is never processed as the client's own.
+	//   - It should keep returning true for an agent that has gone away, for as long as the
+	//     Server may still send messages for it. Otherwise such a message is processed as
+	//     the client's own.
+	//   - When the Server assigns a served agent a new instance uid, the
+	//     AgentIdentification arrives in OnOtherAgentMessage. The proxy should claim the new
+	//     instance uid before that call returns.
+	//
+	// The Server must set the instance uid on every message for a served agent, and must
+	// address an AgentIdentification to the instance uid that the agent has used so far, as
+	// the specification requires. An AgentIdentification that is addressed to the new
+	// instance uid is processed as the client's own, and the client adopts that uid.
 	IsOtherAgent func(instanceUid []byte) bool
 
 	// OnOtherAgentMessage is called for a received ServerToAgent that IsOtherAgent claimed.
-	// Such a message is not processed as the client's own.
+	// Such a message is not processed as the client's own. Like OnMessage, it is called on
+	// the goroutine that receives messages, so the client processes nothing else until it
+	// returns.
 	OnOtherAgentMessage func(ctx context.Context, msg *protobufs.ServerToAgent)
 
 	// OnOpampConnectionSettings is called when the Agent receives an OpAMP

@@ -207,10 +207,12 @@ func (c *wsClient) SendCustomMessage(message *protobufs.CustomMessage) (messageS
 	return c.common.SendCustomMessage(message)
 }
 
+var errRawSendNoInstanceUid = errors.New("SendRawMessage: message has no instance uid")
+
 // SendRawMessage implements OpAMPClient.SendRawMessage.
 func (c *wsClient) SendRawMessage(ctx context.Context, msg *protobufs.AgentToServer) error {
-	if err := ctx.Err(); err != nil {
-		return err
+	if len(msg.GetInstanceUid()) == 0 {
+		return errRawSendNoInstanceUid
 	}
 	return c.sender.SendRaw(ctx, msg)
 }

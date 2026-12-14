@@ -146,15 +146,25 @@ type OpAMPClient interface {
 	// SendRawMessage writes msg to the server as-is on the current connection, from any
 	// goroutine. It does not use or change the client's own pending message, instance uid,
 	// capabilities or sequence number; the caller owns every field of msg. Calls are written
-	// in order. It is meant for a proxy that sends for other agents; their replies arrive in
-	// Callbacks.OnOtherAgentMessage.
+	// in the order of the calls. msg must have an instance uid. It is meant for a proxy that
+	// sends for other agents; what the Server sends for them is delivered as described at
+	// Callbacks.IsOtherAgent.
 	//
-	// A deadline on ctx bounds the write. If the write times out, the connection is closed
-	// and the client reconnects. Without a deadline the call blocks for as long as the
-	// connection does, and the client's own messages wait behind it.
+	// On every new connection the client's own first message is written first. Until then,
+	// and when there is no connection or the connection is being closed, SendRawMessage
+	// returns types.ErrRawSendNotConnected. Callbacks.OnConnect is called before that first
+	// message is written, so a proxy that announces its agents again after a reconnect has
+	// to retry on this error.
 	//
-	// WebSocket only: the HTTP client returns types.ErrRawSendNotSupported. It returns
-	// types.ErrRawSendNotConnected when there is no connection.
+	// If ctx has ended, or ends while the call waits for another write to finish, it
+	// returns ctx.Err(). A deadline on ctx also bounds the write itself, to no less than
+	// one second: if the write times out, the connection is closed and the client
+	// reconnects. Cancelling ctx does not interrupt a write that has started. Without a
+	// deadline the write blocks for as long as the connection does, and the client's own
+	// messages wait behind it. Such a write fails when the client stops, after the time
+	// that the client allows for writing its last messages.
+	//
+	// WebSocket only: the HTTP client returns types.ErrRawSendNotSupported.
 	SendRawMessage(ctx context.Context, msg *protobufs.AgentToServer) error
 
 	// SetAvailableComponents modifies the set of components that are available for configuration

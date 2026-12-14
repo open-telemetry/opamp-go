@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"net"
+	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -57,6 +59,29 @@ func serves(uids ...[]byte) func([]byte) bool {
 	}
 }
 
+// A message without an instance uid is not written.
+func TestSendRawMessageWithoutInstanceUid(t *testing.T) {
+	srv := internal.StartMockServer(t)
+	defer srv.Close()
+	var noUid atomic.Int64
+	srv.SetOnMessage(func(m *protobufs.AgentToServer) *protobufs.ServerToAgent {
+		if len(m.InstanceUid) == 0 {
+			noUid.Add(1)
+		}
+		return nil
+	})
+	c := NewWebSocket(nil)
+	settings := types.StartSettings{OpAMPServerURL: "ws://" + srv.Endpoint}
+	prepareClient(t, &settings, c)
+	require.NoError(t, c.Start(context.Background(), settings))
+	sendWhenConnected(t, c, rawMsg(5, 1, "x"))
+
+	assert.Error(t, c.SendRawMessage(context.Background(), nil))
+	assert.Error(t, c.SendRawMessage(context.Background(), &protobufs.AgentToServer{SequenceNum: 1}))
+	require.NoError(t, c.Stop(context.Background()))
+	assert.Zero(t, noUid.Load())
+}
+
 func TestSendRawMessageNotSupportedOnHTTP(t *testing.T) {
 	assert.ErrorIs(t, NewHTTP(nil).SendRawMessage(context.Background(), rawMsg(9, 1, "x")), types.ErrRawSendNotSupported)
 }
@@ -69,6 +94,7 @@ func TestSendRawMessageBeforeConnect(t *testing.T) {
 // (instance uid, capabilities, sequence numbers, pending message) is unaffected.
 func TestSendRawMessageOrderAndOwnStateUntouched(t *testing.T) {
 	srv := internal.StartMockServer(t)
+	defer srv.Close()
 	var rcv rcvLog
 	srv.SetOnMessage(func(m *protobufs.AgentToServer) *protobufs.ServerToAgent { rcv.add(m); return nil })
 
@@ -121,6 +147,7 @@ func TestSendRawMessageOrderAndOwnStateUntouched(t *testing.T) {
 // Raw sends from many goroutines interleaved with own updates: no corrupted frames, nothing lost.
 func TestSendRawMessageConcurrentWithOwnTraffic(t *testing.T) {
 	srv := internal.StartMockServer(t)
+	defer srv.Close()
 	var rcv rcvLog
 	srv.SetOnMessage(func(m *protobufs.AgentToServer) *protobufs.ServerToAgent { rcv.add(m); return nil })
 	c := NewWebSocket(nil)
@@ -169,6 +196,7 @@ func TestSendRawMessageConcurrentWithOwnTraffic(t *testing.T) {
 
 func TestOnOtherAgentMessage(t *testing.T) {
 	srv := internal.StartMockServer(t)
+	defer srv.Close()
 	cfg := &protobufs.AgentRemoteConfig{Config: &protobufs.AgentConfigMap{}, ConfigHash: []byte("h")}
 	srv.SetOnMessage(func(m *protobufs.AgentToServer) *protobufs.ServerToAgent {
 		if m.CustomMessage == nil {
@@ -238,10 +266,11 @@ func TestOtherAgentMessageWithoutBothCallbacksProcessedAsOwn(t *testing.T) {
 	for name, cb := range map[string]types.Callbacks{
 		"neither":                  {},
 		"only OnOtherAgentMessage": {OnOtherAgentMessage: never},
-		"only IsOtherAgent":        {IsOtherAgent: func([]byte) bool { return true }},
+		"only IsOtherAgent":        {IsOtherAgent: serves(rawMsg(5, 0, "").InstanceUid)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv := internal.StartMockServer(t)
+			defer srv.Close()
 			cfg := &protobufs.AgentRemoteConfig{Config: &protobufs.AgentConfigMap{}, ConfigHash: []byte("h")}
 			srv.SetOnMessage(func(m *protobufs.AgentToServer) *protobufs.ServerToAgent {
 				if m.CustomMessage != nil {
@@ -274,6 +303,7 @@ func sendWhenConnected(t *testing.T, c OpAMPClient, m *protobufs.AgentToServer) 
 
 func TestSendRawMessageAfterStopNotConnected(t *testing.T) {
 	srv := internal.StartMockServer(t)
+	defer srv.Close()
 	c := NewWebSocket(nil)
 	settings := types.StartSettings{OpAMPServerURL: "ws://" + srv.Endpoint}
 	prepareClient(t, &settings, c)
@@ -287,6 +317,7 @@ func TestSendRawMessageAfterStopNotConnected(t *testing.T) {
 // and does not block the caller, the connection is closed, and the client reconnects.
 func TestSendRawMessageWriteDeadline(t *testing.T) {
 	srv := internal.StartMockServer(t)
+	defer srv.Close()
 	stall := make(chan struct{})
 	var once sync.Once
 	release := func() { once.Do(func() { close(stall) }) }
@@ -317,11 +348,377 @@ func TestSendRawMessageWriteDeadline(t *testing.T) {
 	var netErr net.Error
 	require.ErrorAs(t, err, &netErr)
 	assert.True(t, netErr.Timeout())
+	assert.NotErrorIs(t, err, context.DeadlineExceeded, "a write timeout, not the error of the context")
 	assert.Less(t, time.Since(start), 30*time.Second)
 
 	// The client reconnects, and raw sends work again.
 	release()
 	sendWhenConnected(t, c, rawMsg(5, 3, "after"))
+}
+
+// On every connection the client's own message is written before any raw message, also when
+// raw sends are attempted all the time.
+func TestSendRawMessageAfterOwnFirstMessage(t *testing.T) {
+	srv := internal.StartMockServer(t)
+	defer srv.Close()
+	var conns, rawFirst, rawSeen atomic.Int64
+	srv.SetOnWSConnect(func(c *websocket.Conn) {
+		// Read the first message of the connection here. The mock server still delivers
+		// buffered messages of a connection after closing it, so OnMessage cannot tell
+		// which connection a message arrived on.
+		_, b, err := c.ReadMessage()
+		if err != nil {
+			return
+		}
+		var m protobufs.AgentToServer
+		if proto.Unmarshal(b[1:], &m) != nil || m.CustomMessage != nil {
+			rawFirst.Add(1)
+		}
+		conns.Add(1)
+		// Drop the connection after a moment. The client reconnects.
+		time.AfterFunc(2*time.Millisecond, func() { _ = c.Close() })
+	})
+	srv.SetOnMessage(func(m *protobufs.AgentToServer) *protobufs.ServerToAgent {
+		if m.CustomMessage != nil {
+			rawSeen.Add(1)
+		}
+		return nil
+	})
+	c := NewWebSocket(nil)
+	settings := types.StartSettings{
+		OpAMPServerURL: "ws://" + srv.Endpoint,
+		BackoffPolicy:  func() types.BackoffPolicy { return &mockBackoffPolicy{interval: time.Millisecond} },
+	}
+	prepareClient(t, &settings, c)
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := uint64(0); ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if c.SendRawMessage(context.Background(), rawMsg(5, i, "raw")) != nil {
+				runtime.Gosched()
+			}
+		}
+	}()
+	require.NoError(t, c.Start(context.Background(), settings))
+	eventually(t, func() bool { return conns.Load() >= 30 && rawSeen.Load() > 0 })
+	close(stop)
+	<-done
+	require.NoError(t, c.Stop(context.Background()))
+	assert.Zero(t, rawFirst.Load(), "a raw message was the first message on a connection")
+}
+
+// A raw write without a deadline is stuck because the Server stopped reading. Another raw
+// send gives up when its context ends.
+func TestSendRawMessageBehindStuckWrite(t *testing.T) {
+	srv := internal.StartMockServer(t)
+	defer srv.Close()
+	stall := make(chan struct{})
+	srv.SetOnMessage(func(m *protobufs.AgentToServer) *protobufs.ServerToAgent {
+		if m.CustomMessage != nil && m.CustomMessage.Type == "stall" {
+			<-stall // the Server stops reading this connection
+		}
+		return nil
+	})
+	c := NewWebSocket(nil)
+	settings := types.StartSettings{OpAMPServerURL: "ws://" + srv.Endpoint}
+	prepareClient(t, &settings, c)
+	require.NoError(t, c.Start(context.Background(), settings))
+	sendWhenConnected(t, c, rawMsg(5, 1, "stall"))
+
+	// Write without a deadline until a write is stuck.
+	var writes atomic.Int64 // started writes
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		big := rawMsg(5, 2, "big")
+		big.CustomMessage.Data = make([]byte, 1<<20)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			writes.Add(1)
+			if c.SendRawMessage(context.Background(), big) != nil {
+				return
+			}
+		}
+	}()
+	eventually(t, func() bool {
+		n := writes.Load()
+		time.Sleep(300 * time.Millisecond)
+		return n > 0 && writes.Load() == n
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	assert.ErrorIs(t, c.SendRawMessage(ctx, rawMsg(5, 3, "small")), context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), 5*time.Second)
+
+	// The Server reads again, and the stuck write completes.
+	close(stop)
+	close(stall)
+	<-done
+	require.NoError(t, c.Stop(context.Background()))
+}
+
+// With a context that has ended, nothing is written and the connection is kept.
+func TestSendRawMessageWithEndedContext(t *testing.T) {
+	srv := internal.StartMockServer(t)
+	defer srv.Close()
+	var conns, ended, last atomic.Int64
+	srv.SetOnWSConnect(func(*websocket.Conn) { conns.Add(1) })
+	srv.SetOnMessage(func(m *protobufs.AgentToServer) *protobufs.ServerToAgent {
+		switch m.GetCustomMessage().GetType() {
+		case "ended":
+			ended.Add(1)
+		case "last":
+			last.Add(1)
+		}
+		return nil
+	})
+	c := NewWebSocket(nil)
+	settings := types.StartSettings{OpAMPServerURL: "ws://" + srv.Endpoint}
+	prepareClient(t, &settings, c)
+	require.NoError(t, c.Start(context.Background(), settings))
+	defer c.Stop(context.Background())
+	sendWhenConnected(t, c, rawMsg(5, 1, "first"))
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	assert.ErrorIs(t, c.SendRawMessage(cancelled, rawMsg(5, 2, "ended")), context.Canceled)
+	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	assert.ErrorIs(t, c.SendRawMessage(expired, rawMsg(5, 3, "ended")), context.DeadlineExceeded)
+
+	require.NoError(t, c.SendRawMessage(context.Background(), rawMsg(5, 4, "last")))
+	eventually(t, func() bool { return last.Load() == 1 })
+	assert.Zero(t, ended.Load())
+	assert.EqualValues(t, 1, conns.Load())
+}
+
+// A deadline that is about to pass does not cost a healthy connection: a write that has
+// started gets enough time to complete.
+func TestSendRawMessageShortDeadlineKeepsConnection(t *testing.T) {
+	srv := internal.StartMockServer(t)
+	defer srv.Close()
+	var conns, last atomic.Int64
+	srv.SetOnWSConnect(func(*websocket.Conn) { conns.Add(1) })
+	srv.SetOnMessage(func(m *protobufs.AgentToServer) *protobufs.ServerToAgent {
+		if m.GetCustomMessage().GetType() == "last" {
+			last.Add(1)
+		}
+		return nil
+	})
+	c := NewWebSocket(nil)
+	settings := types.StartSettings{OpAMPServerURL: "ws://" + srv.Endpoint}
+	prepareClient(t, &settings, c)
+	require.NoError(t, c.Start(context.Background(), settings))
+	defer c.Stop(context.Background())
+	sendWhenConnected(t, c, rawMsg(5, 0, "first"))
+
+	for i := uint64(1); i <= 2000; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(i%50)*time.Microsecond)
+		err := c.SendRawMessage(ctx, rawMsg(5, i, "short"))
+		cancel()
+		if err != nil {
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		}
+	}
+	require.NoError(t, c.SendRawMessage(context.Background(), rawMsg(5, 2001, "last")))
+	eventually(t, func() bool { return last.Load() == 1 })
+	assert.EqualValues(t, 1, conns.Load())
+}
+
+// The write deadline of a raw send does not stay on the connection.
+func TestSendRawMessageDeadlineNotKept(t *testing.T) {
+	srv := internal.StartMockServer(t)
+	defer srv.Close()
+	var conns, own, last atomic.Int64
+	var late atomic.Bool
+	srv.SetOnWSConnect(func(*websocket.Conn) { conns.Add(1) })
+	srv.SetOnMessage(func(m *protobufs.AgentToServer) *protobufs.ServerToAgent {
+		switch {
+		case m.GetCustomMessage().GetType() == "last":
+			last.Add(1)
+		case m.CustomMessage == nil && late.Load():
+			own.Add(1)
+		}
+		return nil
+	})
+	c := NewWebSocket(nil)
+	settings := types.StartSettings{OpAMPServerURL: "ws://" + srv.Endpoint}
+	prepareClient(t, &settings, c)
+	require.NoError(t, c.Start(context.Background(), settings))
+	defer c.Stop(context.Background())
+	sendWhenConnected(t, c, rawMsg(5, 1, "first"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	require.NoError(t, c.SendRawMessage(ctx, rawMsg(5, 2, "with deadline")))
+
+	// Longer than any write deadline that the send above could have set.
+	time.Sleep(1200 * time.Millisecond)
+	late.Store(true)
+	require.NoError(t, c.SetAgentDescription(createAgentDescr()))
+	eventually(t, func() bool { return own.Load() == 1 })
+	require.NoError(t, c.SendRawMessage(context.Background(), rawMsg(5, 3, "last")))
+	eventually(t, func() bool { return last.Load() == 1 })
+	assert.EqualValues(t, 1, conns.Load())
+}
+
+// Stop writes the client's AgentDisconnect also while raw sends are in progress.
+func TestStopSendsAgentDisconnectDuringRawSends(t *testing.T) {
+	srv := internal.StartMockServer(t)
+	defer srv.Close()
+	var disconnects, raws atomic.Int64
+	srv.SetOnMessage(func(m *protobufs.AgentToServer) *protobufs.ServerToAgent {
+		if m.AgentDisconnect != nil {
+			disconnects.Add(1)
+		}
+		if m.CustomMessage != nil {
+			raws.Add(1)
+		}
+		return nil
+	})
+	for i := int64(1); i <= 5; i++ {
+		c := NewWebSocket(nil)
+		settings := types.StartSettings{OpAMPServerURL: "ws://" + srv.Endpoint}
+		prepareClient(t, &settings, c)
+		require.NoError(t, c.Start(context.Background(), settings))
+
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for seq := uint64(0); ; seq++ {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					if c.SendRawMessage(context.Background(), rawMsg(5, seq, "raw")) != nil {
+						runtime.Gosched()
+					}
+				}
+			}()
+		}
+		seen := raws.Load()
+		eventually(t, func() bool { return raws.Load() > seen+100 })
+		require.NoError(t, c.Stop(context.Background()))
+		close(stop)
+		wg.Wait()
+		eventually(t, func() bool { return disconnects.Load() == i })
+	}
+}
+
+// stallConn is a connection whose writes block once stall is set, as they do when the peer
+// has stopped reading. A blocked write fails when the connection is closed or when its
+// write deadline passes.
+type stallConn struct {
+	net.Conn
+	stall    atomic.Bool
+	blocked  atomic.Bool  // a write has blocked
+	deadline atomic.Value // time.Time
+	closed   chan struct{}
+	once     sync.Once
+}
+
+func (c *stallConn) Write(p []byte) (int, error) {
+	if !c.stall.Load() {
+		return c.Conn.Write(p)
+	}
+	c.blocked.Store(true)
+	for {
+		select {
+		case <-c.closed:
+			return 0, net.ErrClosed
+		case <-time.After(5 * time.Millisecond):
+		}
+		if d, _ := c.deadline.Load().(time.Time); !d.IsZero() && !time.Now().Before(d) {
+			return 0, os.ErrDeadlineExceeded
+		}
+	}
+}
+
+func (c *stallConn) SetWriteDeadline(t time.Time) error {
+	c.deadline.Store(t)
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *stallConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// A raw send without a deadline, made in a callback, is stuck because the Server stopped
+// reading. Stop still returns, and the stuck send fails.
+func TestStopWithRawWriteStuckInCallback(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes as long as the client waits to write its last messages")
+	}
+	srv := internal.StartMockServer(t)
+	defer srv.Close()
+	served := rawMsg(5, 0, "").InstanceUid
+	srv.SetOnMessage(func(m *protobufs.AgentToServer) *protobufs.ServerToAgent {
+		if m.GetCustomMessage().GetType() == "trigger" {
+			return &protobufs.ServerToAgent{InstanceUid: served}
+		}
+		return nil
+	})
+	var conn atomic.Pointer[stallConn]
+	sent := make(chan error, 1)
+	c := NewWebSocket(nil)
+	settings := types.StartSettings{
+		OpAMPServerURL: "ws://" + srv.Endpoint,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			nc, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			sc := &stallConn{Conn: nc, closed: make(chan struct{})}
+			conn.Store(sc)
+			return sc, nil
+		},
+		Callbacks: types.Callbacks{
+			IsOtherAgent: serves(served),
+			OnOtherAgentMessage: func(context.Context, *protobufs.ServerToAgent) {
+				conn.Load().stall.Store(true)
+				sent <- c.SendRawMessage(context.Background(), rawMsg(5, 2, "reply"))
+			},
+		},
+	}
+	prepareClient(t, &settings, c)
+	require.NoError(t, c.Start(context.Background(), settings))
+	sendWhenConnected(t, c, rawMsg(5, 1, "trigger"))
+	eventually(t, func() bool { return conn.Load().blocked.Load() })
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- c.Stop(context.Background()) }()
+	select {
+	case err := <-stopped:
+		assert.NoError(t, err)
+	case <-time.After(30 * time.Second):
+		t.Error("Stop did not return")
+		_ = conn.Load().Close()
+	}
+	select {
+	case err := <-sent:
+		assert.Error(t, err)
+	case <-time.After(5 * time.Second):
+		t.Error("the stuck send did not return")
+	}
 }
 
 // routed records where the client delivered what it received.
@@ -376,6 +773,7 @@ func remoteConfig(hash string) *protobufs.AgentRemoteConfig {
 // and for a uid that nobody claims are the client's own.
 func TestOtherAgentRoutingAfterNewInstanceUid(t *testing.T) {
 	srv := internal.StartMockServer(t)
+	defer srv.Close()
 	newUid := genNewInstanceUid(t)
 	servedUid := genNewInstanceUid(t)
 	unknownUid := genNewInstanceUid(t)
@@ -452,6 +850,7 @@ func TestOtherAgentRoutingAfterNewInstanceUid(t *testing.T) {
 // spec requires, and carries RemoteConfig for the client itself.
 func TestOwnReplyToPreviousUidAfterNewInstanceUid(t *testing.T) {
 	srv := internal.StartMockServer(t)
+	defer srv.Close()
 	newUid := genNewInstanceUid(t)
 	gate := make(chan struct{})
 	got := make(chan string, 4)
@@ -505,6 +904,7 @@ func TestOwnReplyToPreviousUidAfterNewInstanceUid(t *testing.T) {
 // Both are addressed to the old uid, and the reply arrives after the new uid is adopted.
 func TestOwnSecondReplyAfterNewInstanceUid(t *testing.T) {
 	srv := internal.StartMockServer(t)
+	defer srv.Close()
 	newUid := genNewInstanceUid(t)
 	var conn atomic.Pointer[websocket.Conn]
 	srv.SetOnWSConnect(func(c *websocket.Conn) { conn.Store(c) })
@@ -547,6 +947,7 @@ func TestOwnSecondReplyAfterNewInstanceUid(t *testing.T) {
 func TestNewInstanceUidAddressedToNewUid(t *testing.T) {
 	testClients(t, func(t *testing.T, client OpAMPClient) {
 		srv := internal.StartMockServer(t)
+		defer srv.Close()
 		newUid := genNewInstanceUid(t)
 		var nextReply atomic.Value
 		nextReply.Store("")
@@ -596,6 +997,7 @@ func TestNewInstanceUidAddressedToNewUid(t *testing.T) {
 // OnOtherAgentMessage and processes every message as its own.
 func TestOtherAgentCallbacksIgnoredOnHTTP(t *testing.T) {
 	srv := internal.StartMockServer(t)
+	defer srv.Close()
 	served := rawMsg(5, 0, "").InstanceUid
 	srv.SetOnMessage(func(m *protobufs.AgentToServer) *protobufs.ServerToAgent {
 		return &protobufs.ServerToAgent{InstanceUid: served, RemoteConfig: remoteConfig("h")}
