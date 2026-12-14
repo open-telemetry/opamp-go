@@ -93,6 +93,10 @@ type Callbacks struct {
 	// set and differs from this client's own. Such a message is not processed as the client's
 	// own. It is meant for a proxy that sends AgentToServer for other agents with
 	// OpAMPClient.SendRawMessage. If nil, every message is processed as the client's own.
+	//
+	// If the Server assigns this client a new instance uid (AgentIdentification), messages
+	// addressed to the new uid are processed as the client's own from then on, and a message
+	// still addressed to the previous uid is delivered to this callback.
 	OnOtherAgentMessage func(ctx context.Context, msg *protobufs.ServerToAgent)
 
 	// OnOpampConnectionSettings is called when the Agent receives an OpAMP

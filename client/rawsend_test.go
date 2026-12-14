@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -251,4 +252,101 @@ func TestSendRawMessageAfterStopNotConnected(t *testing.T) {
 	sendWhenConnected(t, c, rawMsg(3, 1, "x"))
 	require.NoError(t, c.Stop(context.Background()))
 	assert.ErrorIs(t, c.SendRawMessage(context.Background(), rawMsg(3, 2, "y")), types.ErrNotConnected)
+}
+
+// When the Server assigns the client a new instance uid, messages addressed to the new uid
+// are processed as the client's own and are not routed to OnOtherAgentMessage.
+func TestOnOtherAgentMessageAfterAgentIdentification(t *testing.T) {
+	testClients(t, func(t *testing.T, client OpAMPClient) {
+		srv := internal.StartMockServer(t)
+		cfg := &protobufs.AgentRemoteConfig{Config: &protobufs.AgentConfigMap{}, ConfigHash: []byte("h")}
+		newUid := genNewInstanceUid(t)
+		thirdUid := genNewInstanceUid(t)
+		var oldUid types.InstanceUid
+		var nextReply atomic.Value // what the Server replies to the client's next message
+		nextReply.Store("")
+		var lastUid atomic.Value // instance uid of the client's latest message
+		srv.SetOnMessage(func(m *protobufs.AgentToServer) *protobufs.ServerToAgent {
+			lastUid.Store(m.InstanceUid)
+			switch nextReply.Swap("") {
+			case "assign": // addressed to the uid the Server knows, as the spec requires
+				return &protobufs.ServerToAgent{
+					InstanceUid:         m.InstanceUid,
+					AgentIdentification: &protobufs.AgentIdentification{NewInstanceUid: newUid[:]},
+				}
+			case "to-new":
+				return &protobufs.ServerToAgent{InstanceUid: newUid[:], RemoteConfig: cfg}
+			case "to-old":
+				return &protobufs.ServerToAgent{InstanceUid: oldUid[:], RemoteConfig: cfg}
+			case "to-third":
+				return &protobufs.ServerToAgent{InstanceUid: thirdUid[:], RemoteConfig: cfg}
+			}
+			return &protobufs.ServerToAgent{InstanceUid: m.InstanceUid}
+		})
+		var mu sync.Mutex
+		var others []*protobufs.ServerToAgent
+		var ownCfg, ownIdent int
+		settings := types.StartSettings{OpAMPServerURL: "ws://" + srv.Endpoint, Callbacks: types.Callbacks{
+			OnMessage: func(_ context.Context, m *types.MessageData) {
+				mu.Lock()
+				if m.RemoteConfig != nil {
+					ownCfg++
+				}
+				if m.AgentIdentification != nil {
+					ownIdent++
+				}
+				mu.Unlock()
+			},
+			OnOtherAgentMessage: func(_ context.Context, m *protobufs.ServerToAgent) {
+				mu.Lock()
+				others = append(others, m)
+				mu.Unlock()
+			},
+		}}
+		prepareClient(t, &settings, client)
+		caps := coreCapabilities | protobufs.AgentCapabilities_AgentCapabilities_AcceptsRemoteConfig
+		require.NoError(t, client.SetCapabilities(&caps))
+		oldUid = settings.InstanceUid
+		require.NoError(t, client.Start(context.Background(), settings))
+		defer client.Stop(context.Background())
+		sentWith := func(uid types.InstanceUid) func() bool {
+			return func() bool {
+				b, ok := lastUid.Load().([]byte)
+				return ok && types.InstanceUid(b) == uid
+			}
+		}
+		// reply makes the Server answer the client's next message with the given reply.
+		reply := func(kind string) {
+			nextReply.Store(kind)
+			require.NoError(t, client.SetAgentDescription(createAgentDescr()))
+		}
+		eventually(t, sentWith(oldUid))
+
+		// The Server assigns a new uid. The message carrying it is the client's own.
+		reply("assign")
+		eventually(t, func() bool { mu.Lock(); defer mu.Unlock(); return ownIdent == 1 })
+		mu.Lock()
+		assert.Empty(t, others)
+		mu.Unlock()
+
+		// A message addressed to the new uid is processed as own, not routed to the callback.
+		reply("to-new")
+		eventually(t, func() bool { mu.Lock(); defer mu.Unlock(); return ownCfg == 1 })
+		eventually(t, sentWith(newUid)) // the client's own messages carry the new uid
+		mu.Lock()
+		assert.Empty(t, others, "a message for the newly assigned uid must not go to OnOtherAgentMessage")
+		mu.Unlock()
+
+		// A message still addressed to the previous uid is no longer the client's own.
+		reply("to-old")
+		eventually(t, func() bool { mu.Lock(); defer mu.Unlock(); return len(others) == 1 })
+		// Neither is a message for any other uid.
+		reply("to-third")
+		eventually(t, func() bool { mu.Lock(); defer mu.Unlock(); return len(others) == 2 })
+		mu.Lock()
+		assert.Equal(t, oldUid[:], others[0].InstanceUid)
+		assert.Equal(t, thirdUid[:], others[1].InstanceUid)
+		assert.Equal(t, 1, ownCfg, "messages for other uids must not be processed as own")
+		mu.Unlock()
+	})
 }
