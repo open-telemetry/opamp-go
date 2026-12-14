@@ -247,6 +247,28 @@ func TestRemoteSignerRefreshesChainAfterRotation(t *testing.T) {
 	assert.EqualValues(t, 2, p.chainFetches.Load(), "refreshed chain should be cached")
 }
 
+// A caller that read the chain before another caller refreshed it uses the
+// refreshed chain rather than fetching again.
+func TestRemoteSignerUsesChainRefreshedByAnotherCaller(t *testing.T) {
+	p := newPolicyServer(t)
+	rs := p.signer(t)
+	stale, err := rs.chainDER(t.Context())
+	require.NoError(t, err)
+
+	p.rotate()
+	_, err = rs.Sign(t.Context(), []byte("other")) // refreshes the cache
+	require.NoError(t, err)
+	require.EqualValues(t, 2, p.chainFetches.Load())
+
+	payload := []byte("p")
+	sig, err := rs.sign(t.Context(), payload)
+	require.NoError(t, err)
+	chain, err := rs.replaceStaleChain(t.Context(), stale, payload, sig)
+	require.NoError(t, err)
+	p.assertVerifies(t, SignResult{Payload: payload, Signature: sig, ChainDER: chain})
+	assert.EqualValues(t, 2, p.chainFetches.Load())
+}
+
 func TestRemoteSignerRefreshFailure(t *testing.T) {
 	p := newPolicyServer(t)
 	rs := p.signer(t)

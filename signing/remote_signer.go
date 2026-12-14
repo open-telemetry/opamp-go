@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -203,15 +204,31 @@ func (s *RemoteSigner) Sign(ctx context.Context, payload []byte) (SignResult, er
 		// The chain is most likely stale: the leaf rotated after it was
 		// cached, or was renewed under the same key and the cached copy
 		// expired.
-		chain, err = s.refreshChain(ctx)
-		if err != nil {
+		if chain, err = s.replaceStaleChain(ctx, chain, payload, sig); err != nil {
 			return SignResult{}, err
-		}
-		if err := checkChain(chain, payload, sig); err != nil {
-			return SignResult{}, fmt.Errorf("remote signer: %w", err)
 		}
 	}
 	return SignResult{Payload: payload, Signature: sig, ChainDER: chain}, nil
+}
+
+// replaceStaleChain returns a chain under which sig verifies, replacing
+// stale. It uses the cached chain if another caller has already replaced
+// stale, and otherwise refetches.
+func (s *RemoteSigner) replaceStaleChain(ctx context.Context, stale [][]byte, payload, sig []byte) ([][]byte, error) {
+	s.mu.Lock()
+	cached := s.cachedChain
+	s.mu.Unlock()
+	if cached != nil && !slices.EqualFunc(cached, stale, bytes.Equal) && checkChain(cached, payload, sig) == nil {
+		return cached, nil
+	}
+	chain, err := s.refreshChain(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkChain(chain, payload, sig); err != nil {
+		return nil, fmt.Errorf("remote signer: %w", err)
+	}
+	return chain, nil
 }
 
 // sign POSTs payload to /v1/sign and returns the raw signature bytes.
