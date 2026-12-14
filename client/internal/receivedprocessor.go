@@ -37,6 +37,12 @@ type receivedProcessor struct {
 	// Download reporter interval value
 	// a negative number indicates that the default should be used instead.
 	downloadReporterInt time.Duration
+
+	// previousInstanceUids are the instance uids that the client used on this connection
+	// before the Server assigned it another one, each of them once. They are kept only
+	// when OnOtherAgentMessage is set, which is when isOtherAgent needs them. The
+	// receivedProcessor of a WebSocket client lives for one connection.
+	previousInstanceUids [][]byte
 }
 
 func newReceivedProcessor(
@@ -59,14 +65,30 @@ func newReceivedProcessor(
 	}
 }
 
-// isOtherAgent reports whether a received message is for an agent that a proxy serves over
-// this client's connection. The client's own instance uid is never another agent's, and an
-// instance uid that the proxy does not claim is the client's own. That includes the uid the
-// client used before the Server assigned it a new one.
-func (r *receivedProcessor) isOtherAgent(instanceUid []byte) bool {
-	cb := r.callbacks
-	return cb.OnOtherAgentMessage != nil && cb.IsOtherAgent != nil && len(instanceUid) > 0 &&
-		!bytes.Equal(instanceUid, r.sender.NextMessage().InstanceUid()) && cb.IsOtherAgent(instanceUid)
+// isOtherAgent reports whether a received message is for another agent, one that a proxy
+// serves over this client's connection. What is the client's own is decided from what the
+// client itself knows, so that a message for an agent that the proxy does not know, or no
+// longer knows, is never processed as the client's own. A message is the client's own when
+// its instance uid is not set, is the client's instance uid, or is an instance uid that the
+// client used earlier on this connection. Messages for an earlier uid can be under way when
+// the Server assigns a new one.
+func (r *receivedProcessor) isOtherAgent(msg *protobufs.ServerToAgent) bool {
+	uid := msg.InstanceUid
+	if r.callbacks.OnOtherAgentMessage == nil || len(uid) == 0 ||
+		bytes.Equal(uid, r.sender.NextMessage().InstanceUid()) {
+		return false
+	}
+	return !r.usedEarlier(uid)
+}
+
+// usedEarlier reports whether the client used uid earlier on this connection.
+func (r *receivedProcessor) usedEarlier(uid []byte) bool {
+	for _, previous := range r.previousInstanceUids {
+		if bytes.Equal(uid, previous) {
+			return true
+		}
+	}
+	return false
 }
 
 // ProcessReceivedMessage is the entry point into the processing routine. It examines
@@ -74,7 +96,7 @@ func (r *receivedProcessor) isOtherAgent(instanceUid []byte) bool {
 // This function will call any relevant callbacks.
 // It returns the retry delay supplied in a processed UNAVAILABLE response.
 func (r *receivedProcessor) ProcessReceivedMessage(ctx context.Context, msg *protobufs.ServerToAgent) (retryAfter internal.OptionalDuration) {
-	if r.isOtherAgent(msg.InstanceUid) {
+	if r.isOtherAgent(msg) {
 		r.callbacks.OnOtherAgentMessage(ctx, msg)
 		return internal.OptionalDuration{}
 	}
@@ -382,10 +404,16 @@ func (r *receivedProcessor) rcvAgentIdentification(ctx context.Context, agentId 
 		return err
 	}
 
+	previous := r.sender.NextMessage().InstanceUid()
 	err := r.sender.SetInstanceUid(types.InstanceUid(agentId.NewInstanceUid))
 	if err != nil {
 		r.logger.Errorf(ctx, "Error while setting instance uid: %v", err)
 		return err
+	}
+	// Messages for the previous instance uid may still be under way. See isOtherAgent.
+	if r.callbacks.OnOtherAgentMessage != nil && !bytes.Equal(previous, agentId.NewInstanceUid) &&
+		!r.usedEarlier(previous) {
+		r.previousInstanceUids = append(r.previousInstanceUids, previous)
 	}
 
 	// If we set up a new instance ID, reset the RequestInstanceUid flag.

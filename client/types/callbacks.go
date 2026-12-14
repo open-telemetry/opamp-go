@@ -89,39 +89,35 @@ type Callbacks struct {
 	// to avoid blocking the OpAMPClient.
 	OnMessage func(ctx context.Context, msg *MessageData)
 
-	// IsOtherAgent and OnOtherAgentMessage let a proxy receive the messages for the agents
-	// it serves over this client's connection (see OpAMPClient.SendRawMessage). Both must be
-	// set: with either one nil, every received message is processed as the client's own.
-	// WebSocket only: the HTTP client ignores both.
+	// OnOtherAgentMessage, if set, lets a proxy receive the messages for the agents that it
+	// serves over this client's connection (see OpAMPClient.SendRawMessage). It is called
+	// for a received ServerToAgent that is not the client's own, and the client does not
+	// process such a message. If it is nil, every received message is processed as the
+	// client's own. WebSocket only: the HTTP client ignores it.
 	//
-	// IsOtherAgent reports whether instanceUid belongs to an agent that the proxy serves. It
-	// is called for a received ServerToAgent whose InstanceUid is set and differs from the
-	// client's own. It is called on the goroutine that receives messages and must return
-	// quickly. A message goes to OnOtherAgentMessage only when it returns true.
+	// A message is the client's own when its instance uid is not set, is the client's
+	// instance uid, or is an instance uid that the client used earlier on the same
+	// connection, before the Server assigned it a new one. Messages for an earlier uid can
+	// be under way when the uid changes.
 	//
-	// Every other message is processed as the client's own, as it is without these
-	// callbacks. That includes a message without an instance uid, and a message addressed to
-	// an instance uid that the client used before the Server assigned it a new one. So
-	// IsOtherAgent must be exact:
-	//   - It must return true only for agents that the proxy serves. A message that it
-	//     claims is never processed as the client's own.
-	//   - It should keep returning true for an agent that has gone away, for as long as the
-	//     Server may still send messages for it. Otherwise such a message is processed as
-	//     the client's own.
-	//   - When the Server assigns a served agent a new instance uid, the
-	//     AgentIdentification arrives in OnOtherAgentMessage. The proxy should claim the new
-	//     instance uid before that call returns.
+	// Every other message is delivered here, whether or not the proxy knows the agent. The
+	// proxy passes it on, or drops it when the agent is unknown or gone. A proxy must not
+	// serve an agent with an instance uid that the client uses, or has used on the
+	// connection. The proxy knows these from StartSettings.InstanceUid and from the
+	// AgentIdentification in MessageData.
 	//
 	// The Server must set the instance uid on every message for a served agent, and must
 	// address an AgentIdentification to the instance uid that the agent has used so far, as
-	// the specification requires. An AgentIdentification that is addressed to the new
-	// instance uid is processed as the client's own, and the client adopts that uid.
-	IsOtherAgent func(instanceUid []byte) bool
-
-	// OnOtherAgentMessage is called for a received ServerToAgent that IsOtherAgent claimed.
-	// Such a message is not processed as the client's own. Like OnMessage, it is called on
-	// the goroutine that receives messages, so the client processes nothing else until it
-	// returns.
+	// the specification requires. An AgentIdentification for the client that is addressed
+	// to the new instance uid is delivered here like any message for an unknown agent, and
+	// the client does not adopt the uid.
+	//
+	// After an UNAVAILABLE ErrorResponse for the client that says when to retry, the client
+	// closes the connection and discards what it still receives on it, also for other
+	// agents.
+	//
+	// Like OnMessage, it is called on the goroutine that receives messages, so the client
+	// processes nothing else until it returns.
 	OnOtherAgentMessage func(ctx context.Context, msg *protobufs.ServerToAgent)
 
 	// OnOpampConnectionSettings is called when the Agent receives an OpAMP

@@ -41,8 +41,7 @@ func NewHTTP(logger types.Logger) *httpClient {
 // Start implements OpAMPClient.Start.
 func (c *httpClient) Start(ctx context.Context, settings types.StartSettings) error {
 	// Messages for other agents cannot be sent over HTTP (see SendRawMessage), so none are
-	// routed to them either.
-	settings.Callbacks.IsOtherAgent = nil
+	// delivered for them either.
 	settings.Callbacks.OnOtherAgentMessage = nil
 
 	if err := c.common.PrepareStart(ctx, settings); err != nil {

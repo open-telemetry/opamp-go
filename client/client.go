@@ -147,14 +147,20 @@ type OpAMPClient interface {
 	// goroutine. It does not use or change the client's own pending message, instance uid,
 	// capabilities or sequence number; the caller owns every field of msg. Calls are written
 	// in the order of the calls. msg must have an instance uid. It is meant for a proxy that
-	// sends for other agents; what the Server sends for them is delivered as described at
-	// Callbacks.IsOtherAgent.
+	// sends for other agents; what the Server sends for them is delivered to
+	// Callbacks.OnOtherAgentMessage.
 	//
 	// On every new connection the client's own first message is written first. Until then,
 	// and when there is no connection or the connection is being closed, SendRawMessage
 	// returns types.ErrRawSendNotConnected. Callbacks.OnConnect is called before that first
 	// message is written, so a proxy that announces its agents again after a reconnect has
 	// to retry on this error.
+	//
+	// Any error means that the message may not have reached the Server. While a connection
+	// is being lost, a send can also fail with the error of the write and not with
+	// types.ErrRawSendNotConnected. A proxy that needs the message delivered sends it again
+	// on the next connection. No error means that the message was written to the
+	// connection, not that the Server has received it.
 	//
 	// If ctx has ended, or ends while the call waits for another write to finish, it
 	// returns ctx.Err(). A deadline on ctx also bounds the write itself, to no less than
