@@ -38,7 +38,7 @@ func startServerWithLogger(t *testing.T, settings *StartSettings, logger clientt
 	srv := New(logger)
 	require.NotNil(t, srv)
 	if settings.ListenEndpoint == "" {
-		// Find an avaiable port to listen on.
+		// Find an available port to listen on.
 		settings.ListenEndpoint = testhelpers.GetAvailableLocalAddress()
 	}
 	if settings.ListenPath == "" {
