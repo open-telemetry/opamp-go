@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,7 +44,8 @@ func testWSClientTimesOutWhileClosingStalledFrame(t *testing.T, useTLS bool) {
 	}
 	defer server.Close()
 
-	client := NewWebSocket(nil)
+	logger := &wsShutdownTestLogger{}
+	client := NewWebSocket(logger)
 	client.connShutdownTimeout = 100 * time.Millisecond
 	settings := types.StartSettings{OpAMPServerURL: server.URL}
 	if useTLS {
@@ -78,6 +80,18 @@ func testWSClientTimesOutWhileClosingStalledFrame(t *testing.T, useTLS bool) {
 		require.True(t, err == nil || errors.Is(err, io.EOF), "peer did not observe a closed socket: %v", err)
 	case <-ctx.Done():
 		t.Fatal("Stop left the WebSocket transport open")
+	}
+	require.Zero(t, logger.unexpectedReadErrors.Load(), "normal shutdown timeout was reported as an unexpected read error")
+}
+
+type wsShutdownTestLogger struct {
+	sharedinternal.NopLogger
+	unexpectedReadErrors atomic.Int32
+}
+
+func (l *wsShutdownTestLogger) Errorf(_ context.Context, format string, _ ...any) {
+	if format == "Unexpected error while receiving: %v" {
+		l.unexpectedReadErrors.Add(1)
 	}
 }
 

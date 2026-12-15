@@ -546,9 +546,12 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 		c.sender.NextMessage().Update(func(msg *protobufs.AgentToServer) {})
 	}
 
-	// Create a cancellable context for background processors.
+	// Keep the receiver live when the sender is canceled so it can process
+	// queued messages and the peer's Close during the shutdown grace period.
 	senderCtx, stopSender := context.WithCancel(ctx)
 	defer stopSender()
+	receiverCtx, stopReceiver := context.WithCancel(context.Background())
+	defer stopReceiver()
 
 	// Use a single grace period for pending writes and the closing handshake.
 	// Close the underlying socket at its deadline to interrupt blocked reads
@@ -561,6 +564,8 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 		defer timer.Stop()
 		select {
 		case <-timer.C:
+			// Classify a read interrupted by the local timeout as cancellation.
+			stopReceiver()
 			if socket != nil {
 				_ = socket.Close()
 			}
@@ -599,11 +604,6 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 	)
 	r.SetCompressionCheck(c.checkCompression)
 
-	// When the wsclient is closed, the context passed to runOneCycle will be canceled.
-	// The receiver should keep running and processing messages
-	// until it received a Close message from the server which means the server has no more messages.
-	receiverCtx, stopReceiver := context.WithCancel(context.Background())
-	defer stopReceiver()
 	r.Start(receiverCtx, func() {
 		c.scheduleAgentDisconnect()
 		stopSender()
@@ -633,7 +633,6 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 			c.common.Logger.Debugf(ctx, "Receiver stopped.")
 		case <-shutdownTimedOut:
 			c.common.Logger.Debugf(ctx, "Timeout waiting for receiver to stop.")
-			stopReceiver()
 			<-r.IsStopped()
 		}
 		res.attested = r.WasAttested()
