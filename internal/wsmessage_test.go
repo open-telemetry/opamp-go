@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/coder/websocket"
 	"github.com/stretchr/testify/assert"
@@ -19,10 +20,12 @@ func TestWSReadLimit(t *testing.T) {
 	assert.Equal(t, int64(1024), WSReadLimit(1024))
 }
 
-func TestReadWSMessageReusesBuffer(t *testing.T) {
+func TestWSMessageReader(t *testing.T) {
+	large := bytes.Repeat([]byte("b"), 100<<10)
 	messages := [][]byte{
 		bytes.Repeat([]byte("a"), 10),
-		bytes.Repeat([]byte("b"), 100<<10),
+		large,
+		large,
 		bytes.Repeat([]byte("c"), 3),
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -46,11 +49,27 @@ func TestReadWSMessageReusesBuffer(t *testing.T) {
 	t.Cleanup(func() { _ = conn.CloseNow() })
 	conn.SetReadLimit(-1)
 
-	var buf bytes.Buffer
-	for _, want := range messages {
-		mt, got, err := ReadWSMessage(context.Background(), conn, &buf)
+	var r WSMessageReader
+	read := func(want []byte) {
+		t.Helper()
+		mt, got, err := r.ReadMessage(context.Background(), conn)
 		require.NoError(t, err)
 		assert.Equal(t, websocket.MessageBinary, mt)
 		assert.Equal(t, want, got)
 	}
+
+	read(messages[0])
+	read(messages[1])
+	largeCap := r.buf.Cap()
+	require.Greater(t, largeCap, maxRetainedWSReadBuf)
+	read(messages[2])
+	assert.Equal(t, largeCap, r.buf.Cap(), "the large buffer is reused for the next large message")
+	read(messages[3])
+
+	// After a small message, the large buffer is released before waiting.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	_, _, err = r.ReadMessage(ctx, conn)
+	require.Error(t, err)
+	assert.LessOrEqual(t, r.buf.Cap(), maxRetainedWSReadBuf)
 }

@@ -1,7 +1,6 @@
 package internal
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"net/url"
@@ -38,8 +37,8 @@ type wsReceiver struct {
 	attestationFailure bool
 	connectionError    bool
 
-	// readBuf is reused for every received message.
-	readBuf bytes.Buffer
+	// reader reads the received messages.
+	reader internal.WSMessageReader
 }
 
 // NewWSReceiver creates a new Receiver that uses WebSocket to receive
@@ -161,14 +160,15 @@ func (r *wsReceiver) ReceiverLoop(ctx context.Context) {
 }
 
 func (r *wsReceiver) receiveMessage(ctx context.Context, msg *protobufs.ServerToAgent) error {
-	mt, data, err := internal.ReadWSMessage(ctx, r.conn, &r.readBuf)
+	mt, data, err := r.reader.ReadMessage(ctx, r.conn)
 	if err != nil {
 		return err
 	}
 	if mt != websocket.MessageBinary {
 		return fmt.Errorf("unsupported message type: %v", mt)
 	}
-	// Unmarshalling copies what it keeps from data, so readBuf can be reused.
+	// Unmarshalling copies what it keeps from data, which is only valid until
+	// the next message is read.
 	protoBytes, err := internal.StripWSMessageHeader(data)
 	if err != nil {
 		return fmt.Errorf("cannot decode received message: %w", err)

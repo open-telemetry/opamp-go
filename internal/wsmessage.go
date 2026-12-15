@@ -68,21 +68,42 @@ func WriteWSMessage(ctx context.Context, conn *websocket.Conn, msg proto.Message
 	return nil
 }
 
-// ReadWSMessage reads the next message from conn into buf, replacing its
-// contents, and returns the message type and the message bytes. The bytes
-// alias buf and are only valid until buf is modified.
+// maxRetainedWSReadBuf is the largest message for which a WSMessageReader
+// keeps a larger read buffer. A buffer grown for a large message is reused
+// while large messages follow, and released once a message that fits in
+// maxRetainedWSReadBuf has been read.
+const maxRetainedWSReadBuf = 64 << 10
+
+// WSMessageReader reads WebSocket messages into a buffer that it reuses.
+//
+// Reusing the buffer avoids growing a new one for every message, and keeps the
+// number of reads per message, each of which costs a timer when the context
+// can be cancelled, independent of the message size. A buffer grown for a
+// large message is kept while large messages follow, so that they reuse it,
+// and released before waiting for the message after a small one, so that a
+// connection does not hold on to it.
+//
+// The zero value is ready to use. A WSMessageReader must not be used
+// concurrently.
+type WSMessageReader struct {
+	buf bytes.Buffer
+}
+
+// ReadMessage reads the next message from conn and returns its type and
+// bytes. The bytes are only valid until the next call to ReadMessage.
 //
 // If reading fails before a message starts, the message type is 0 and there
 // are no bytes. If it fails during a message, they are the message's type and
 // the part of it that was read. Bytes returned with the error by the failing
 // read are left out: github.com/coder/websocket returns the payload of a frame
 // it could not read completely without unmasking it.
-//
-// Reusing buf across messages avoids growing a new buffer for every message,
-// and keeps the number of reads per message, each of which costs a timer when
-// ctx can be cancelled, independent of the message size.
-func ReadWSMessage(ctx context.Context, conn *websocket.Conn, buf *bytes.Buffer) (websocket.MessageType, []byte, error) {
-	mt, r, err := conn.Reader(ctx)
+func (r *WSMessageReader) ReadMessage(ctx context.Context, conn *websocket.Conn) (websocket.MessageType, []byte, error) {
+	buf := &r.buf
+	if buf.Cap() > maxRetainedWSReadBuf && buf.Len() <= maxRetainedWSReadBuf {
+		// The last message did not need the large buffer.
+		*buf = bytes.Buffer{}
+	}
+	mt, rd, err := conn.Reader(ctx)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -92,7 +113,7 @@ func ReadWSMessage(ctx context.Context, conn *websocket.Conn, buf *bytes.Buffer)
 			buf.Grow(bytes.MinRead)
 		}
 		p := buf.AvailableBuffer()[:buf.Available()]
-		n, err := r.Read(p)
+		n, err := rd.Read(p)
 		if err != nil && err != io.EOF {
 			return mt, buf.Bytes(), err
 		}
