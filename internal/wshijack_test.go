@@ -79,19 +79,42 @@ func (w *bufferedStatusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return http.NewResponseController(w.ResponseWriter).Hijack()
 }
 
-func TestHijackRecorderUpgradesBufferedStatusWriter(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := websocket.Accept(NewHijackRecorder(&bufferedStatusWriter{ResponseWriter: w}), r, nil)
-		if err != nil {
-			return
-		}
-		_ = conn.CloseNow()
-	}))
-	t.Cleanup(srv.Close)
+// unwrappingWriter is middleware that wraps a writer and only exposes it
+// through Unwrap.
+type unwrappingWriter struct {
+	http.ResponseWriter
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	conn, _, err := websocket.Dial(ctx, srv.URL, nil)
-	require.NoError(t, err, "the 101 response was not written before the connection was hijacked")
-	_ = conn.CloseNow()
+func (w unwrappingWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func TestHijackRecorderUpgradesBufferedStatusWriter(t *testing.T) {
+	tests := []struct {
+		name string
+		wrap func(http.ResponseWriter) http.ResponseWriter
+	}{
+		{"direct", func(w http.ResponseWriter) http.ResponseWriter {
+			return &bufferedStatusWriter{ResponseWriter: w}
+		}},
+		{"behind middleware", func(w http.ResponseWriter) http.ResponseWriter {
+			return unwrappingWriter{&bufferedStatusWriter{ResponseWriter: w}}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := websocket.Accept(NewHijackRecorder(tt.wrap(w)), r, nil)
+				if err != nil {
+					return
+				}
+				_ = conn.CloseNow()
+			}))
+			t.Cleanup(srv.Close)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			conn, _, err := websocket.Dial(ctx, srv.URL, nil)
+			require.NoError(t, err, "the 101 response was not written before the connection was hijacked")
+			_ = conn.CloseNow()
+		})
+	}
 }
