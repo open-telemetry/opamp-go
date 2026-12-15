@@ -132,7 +132,7 @@ func (c *wsClient) Start(ctx context.Context, settings types.StartSettings) erro
 		c.transport.DialContext = settings.DialContext
 	}
 	if settings.ProxyURL == "" {
-		c.useEnvironmentProxy()
+		c.useEnvironmentProxy(settings.TLSConfig)
 	}
 	c.transport.DialContext = dialWithTimeout(c.transport.DialContext, defaultHandshakeTimeout)
 
@@ -717,12 +717,32 @@ func newProxyConnectDial(proxyURL *url.URL, forward dialContextFunc, opts ...dia
 	}, nil
 }
 
+// proxyTLSConfig returns the TLS settings for the connection to the HTTPS
+// proxy at proxyURL: a copy of cfg that verifies the proxy's host name. The
+// proxy dialer refuses a configuration without a ServerName, and the
+// ServerName of cfg, if any, is the Server's.
+func proxyTLSConfig(proxyURL *url.URL, cfg *tls.Config) *tls.Config {
+	if cfg == nil {
+		cfg = &tls.Config{}
+	} else {
+		cfg = cfg.Clone()
+	}
+	cfg.ServerName = proxyURL.Hostname()
+	return cfg
+}
+
 // newEnvironmentProxyDial is newProxyConnectDial for a proxy from the
 // environment. As gorilla/websocket did, it sends the credentials in the proxy
 // URL whenever a password is set, even if the user name or the password is
 // empty; the proxy dialer would only send them if both are non-empty.
-func newEnvironmentProxyDial(proxyURL *url.URL, forward dialContextFunc) (dialContextFunc, error) {
+//
+// tlsConfig is used for the connection to an HTTPS proxy, as for an explicit
+// proxy URL.
+func newEnvironmentProxyDial(proxyURL *url.URL, forward dialContextFunc, tlsConfig *tls.Config) (dialContextFunc, error) {
 	var opts []dialer.Option
+	if strings.EqualFold(proxyURL.Scheme, "https") {
+		opts = append(opts, dialer.WithTLS(proxyTLSConfig(proxyURL, tlsConfig)))
+	}
 	if user := proxyURL.User; user != nil {
 		withoutUser := *proxyURL
 		withoutUser.User = nil
@@ -746,7 +766,7 @@ func newEnvironmentProxyDial(proxyURL *url.URL, forward dialContextFunc) (dialCo
 // as SOCKS5, are left to the transport.
 //
 // This method is not thread safe and must be called before c.transport is used.
-func (c *wsClient) useEnvironmentProxy() {
+func (c *wsClient) useEnvironmentProxy(tlsConfig *tls.Config) {
 	proxyFunc := c.proxyFromEnvironment
 	c.transport.Proxy = func(req *http.Request) (*url.URL, error) {
 		proxyURL, err := proxyFunc(req)
@@ -774,7 +794,7 @@ func (c *wsClient) useEnvironmentProxy() {
 			return forward(ctx, network, addr)
 		}
 		c.common.Logger.Debugf(ctx, "Connecting to %s through proxy %s", addr, proxyURL.Redacted())
-		proxyDial, err := newEnvironmentProxyDial(proxyURL, forward)
+		proxyDial, err := newEnvironmentProxyDial(proxyURL, forward, tlsConfig)
 		if err != nil {
 			return nil, err
 		}
@@ -810,7 +830,7 @@ func (c *wsClient) useProxy(proxy string, headers http.Header, cfg *tls.Config) 
 		opts := []dialer.Option{dialer.WithProxyConnectHeaders(headers)}
 		if strings.EqualFold(proxyURL.Scheme, "https") {
 			// TLS settings for the connection to the proxy itself.
-			opts = append(opts, dialer.WithTLS(cfg))
+			opts = append(opts, dialer.WithTLS(proxyTLSConfig(proxyURL, cfg)))
 		}
 		proxyDial, err := newProxyConnectDial(proxyURL, (&net.Dialer{}).DialContext, opts...)
 		if err != nil {
