@@ -382,11 +382,20 @@ func readWSMessage(ctx context.Context, wsConn *websocket.Conn, reader *internal
 	return int(mt), msgBytes, err
 }
 
-// isUnexpectedCloseError reports whether err is a WebSocket close error with a
-// status code other than normal closure.
+// isUnexpectedCloseError reports whether err ends the WebSocket connection
+// unexpectedly: with a close status other than normal closure, or without a
+// close frame because the peer dropped the connection. gorilla/websocket
+// reported the latter as abnormal closure (1006). An error after the
+// connection was closed locally is not unexpected.
 func isUnexpectedCloseError(err error) bool {
-	code := websocket.CloseStatus(err)
-	return code != -1 && code != websocket.StatusNormalClosure
+	switch websocket.CloseStatus(err) {
+	case websocket.StatusNormalClosure:
+		return false
+	case -1:
+		return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+	default:
+		return true
+	}
 }
 
 func readAllLimited(w http.ResponseWriter, r io.ReadCloser, limit int64, kind string) ([]byte, error) {

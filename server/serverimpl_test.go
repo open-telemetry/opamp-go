@@ -524,6 +524,39 @@ func TestServerReceiveSendErrorMessage(t *testing.T) {
 	assert.NotNil(t, errInfo.err)
 }
 
+func TestIsUnexpectedCloseError(t *testing.T) {
+	assert.False(t, isUnexpectedCloseError(websocket.CloseError{Code: websocket.StatusNormalClosure}))
+	assert.True(t, isUnexpectedCloseError(fmt.Errorf("read: %w", websocket.CloseError{Code: websocket.StatusGoingAway})))
+	assert.True(t, isUnexpectedCloseError(fmt.Errorf("failed to read frame header: %w", io.EOF)), "the peer dropped the connection")
+	assert.True(t, isUnexpectedCloseError(fmt.Errorf("failed to read frame payload: %w", io.ErrUnexpectedEOF)), "the peer dropped the connection")
+	assert.False(t, isUnexpectedCloseError(net.ErrClosed), "the connection was closed locally")
+}
+
+func TestServerAbruptDisconnectIsUnexpected(t *testing.T) {
+	var readErr atomic.Value
+	callbacks := types.Callbacks{
+		OnConnecting: func(request *http.Request) types.ConnectionResponse {
+			return types.ConnectionResponse{Accept: true, ConnectionCallbacks: types.ConnectionCallbacks{
+				OnReadMessageError: func(conn types.Connection, mt int, msgByte []byte, err error) {
+					readErr.Store(err)
+				},
+			}}
+		},
+	}
+	settings := &StartSettings{Settings: Settings{Callbacks: callbacks}}
+	srv := startServer(t, settings)
+	defer srv.Stop(context.Background())
+
+	conn, _, err := dialClient(settings)
+	require.NoError(t, err)
+
+	// Drop the connection without a close frame.
+	_ = conn.Conn.CloseNow()
+
+	eventually(t, func() bool { return readErr.Load() != nil })
+	assert.True(t, isUnexpectedCloseError(readErr.Load().(error)), "%v", readErr.Load())
+}
+
 func TestServerUnexpectedCloseCallsOnReadMessageError(t *testing.T) {
 	var readErr atomic.Value
 	var readMT atomic.Int64
