@@ -27,6 +27,7 @@ require (
 	golang.org/x/telemetry v0.0.0-20261209163622-71384a4e5764 // indirect
 	golang.org/x/text v0.3.8 // indirect
 	golang.org/x/tools v0.54.0 // indirect
+	golang.org/x/vuln v1.10.0 // indirect
 	gopkg.in/ini.v1 v1.57.0 // indirect
 	gopkg.in/yaml.v2 v2.3.0 // indirect
 	mvdan.cc/gofumpt v0.12.0 // indirect
@@ -35,5 +36,6 @@ require (
 tool (
 	github.com/ory/go-acc
 	golang.org/x/tools/cmd/goimports
+	golang.org/x/vuln/cmd/govulncheck
 	mvdan.cc/gofumpt
 )
