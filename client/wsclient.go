@@ -319,6 +319,10 @@ func (c *wsClient) tryConnectOnce(ctx context.Context) (retryAfter sharedinterna
 	}()
 	dialOptions := c.dialOptions
 	dialOptions.HTTPHeader = c.getHeader()
+	if c.url.User != nil {
+		return sharedinternal.OptionalDuration{}, errors.New("websocket: user name and password are not allowed in websocket URL")
+	}
+	dialOptions.HTTPHeader, dialOptions.Subprotocols = websocketSubprotocols(dialOptions.HTTPHeader)
 	// The HTTP client ignores a Host entry in the header map. Honor it, as
 	// gorilla/websocket did, e.g. for virtual hosting behind an IP address.
 	dialOptions.Host = dialOptions.HTTPHeader.Get("Host")
@@ -353,6 +357,34 @@ func (c *wsClient) tryConnectOnce(ctx context.Context) (retryAfter sharedinterna
 	c.common.Callbacks.OnConnect(ctx)
 
 	return sharedinternal.OptionalDuration{Defined: false}, nil
+}
+
+// websocketSubprotocols transfers an offer from Header or HeaderFunc to the
+// dialer options so it can also validate the server's selection.
+func websocketSubprotocols(header http.Header) (http.Header, []string) {
+	var protocols []string
+	for name, values := range header {
+		if !strings.EqualFold(name, "Sec-WebSocket-Protocol") {
+			continue
+		}
+		for _, value := range values {
+			for token := range strings.SplitSeq(value, ",") {
+				if token = strings.TrimSpace(token); token != "" {
+					protocols = append(protocols, token)
+				}
+			}
+		}
+	}
+	if len(protocols) == 0 {
+		return header, nil
+	}
+	header = header.Clone()
+	for name := range header {
+		if strings.EqualFold(name, "Sec-WebSocket-Protocol") {
+			delete(header, name)
+		}
+	}
+	return header, protocols
 }
 
 // newBackoffPolicy returns a fresh policy for a retry sequence.
