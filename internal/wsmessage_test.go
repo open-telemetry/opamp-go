@@ -73,3 +73,61 @@ func TestWSMessageReader(t *testing.T) {
 	require.Error(t, err)
 	assert.LessOrEqual(t, r.buf.Cap(), maxRetainedWSReadBuf)
 }
+
+func TestWSMessageReaderReleasesBufferWhenIdle(t *testing.T) {
+	orig := largeWSReadBufIdleTimeout
+	largeWSReadBufIdleTimeout = 10 * time.Millisecond
+	t.Cleanup(func() { largeWSReadBufIdleTimeout = orig })
+
+	large := bytes.Repeat([]byte("a"), 100<<10)
+	small := []byte("b")
+	sendSmall := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		if err := conn.Write(r.Context(), websocket.MessageBinary, large); err != nil {
+			return
+		}
+		<-sendSmall
+		if err := conn.Write(r.Context(), websocket.MessageBinary, small); err != nil {
+			return
+		}
+		_, _, _ = conn.Read(r.Context())
+	}))
+	t.Cleanup(srv.Close)
+
+	conn, _, err := websocket.Dial(context.Background(), srv.URL, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.CloseNow() })
+	conn.SetReadLimit(-1)
+
+	var r WSMessageReader
+	_, got, err := r.ReadMessage(context.Background(), conn)
+	require.NoError(t, err)
+	require.Equal(t, large, got)
+
+	done := make(chan []byte)
+	go func() {
+		_, got, err := r.ReadMessage(context.Background(), conn)
+		assert.NoError(t, err)
+		done <- got
+	}()
+
+	// While waiting for the next message, the large buffer is released.
+	assert.Eventually(t, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.buf.Cap() <= maxRetainedWSReadBuf
+	}, 5*time.Second, time.Millisecond)
+
+	close(sendSmall)
+	select {
+	case got := <-done:
+		assert.Equal(t, small, got)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the next message was not read")
+	}
+}

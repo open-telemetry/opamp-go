@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
+	"time"
 
 	"github.com/coder/websocket"
 	"google.golang.org/protobuf/proto"
@@ -68,24 +70,28 @@ func WriteWSMessage(ctx context.Context, conn *websocket.Conn, msg proto.Message
 	return nil
 }
 
-// maxRetainedWSReadBuf is the largest message for which a WSMessageReader
-// keeps a larger read buffer. A buffer grown for a large message is reused
-// while large messages follow, and released once a message that fits in
-// maxRetainedWSReadBuf has been read.
+// maxRetainedWSReadBuf is the largest read buffer that a WSMessageReader keeps
+// while it waits for a message.
 const maxRetainedWSReadBuf = 64 << 10
+
+// largeWSReadBufIdleTimeout is how long a WSMessageReader keeps a read buffer
+// larger than maxRetainedWSReadBuf while it waits for the next message.
+var largeWSReadBufIdleTimeout = time.Second
 
 // WSMessageReader reads WebSocket messages into a buffer that it reuses.
 //
 // Reusing the buffer avoids growing a new one for every message, and keeps the
 // number of reads per message, each of which costs a timer when the context
 // can be cancelled, independent of the message size. A buffer grown for a
-// large message is kept while large messages follow, so that they reuse it,
-// and released before waiting for the message after a small one, so that a
-// connection does not hold on to it.
+// large message is released once the connection has waited
+// largeWSReadBufIdleTimeout for the next message, so that an idle connection
+// does not hold on to it, and right away after a message that did not need
+// it. Large messages that follow each other closely reuse it.
 //
 // The zero value is ready to use. A WSMessageReader must not be used
 // concurrently.
 type WSMessageReader struct {
+	mu  sync.Mutex // guards buf against the idle timer
 	buf bytes.Buffer
 }
 
@@ -98,15 +104,35 @@ type WSMessageReader struct {
 // read are left out: github.com/coder/websocket returns the payload of a frame
 // it could not read completely without unmasking it.
 func (r *WSMessageReader) ReadMessage(ctx context.Context, conn *websocket.Conn) (websocket.MessageType, []byte, error) {
-	buf := &r.buf
-	if buf.Cap() > maxRetainedWSReadBuf && buf.Len() <= maxRetainedWSReadBuf {
-		// The last message did not need the large buffer.
-		*buf = bytes.Buffer{}
+	r.mu.Lock()
+	var idle *time.Timer
+	if r.buf.Cap() > maxRetainedWSReadBuf {
+		if r.buf.Len() <= maxRetainedWSReadBuf {
+			// The last message did not need the large buffer.
+			r.buf = bytes.Buffer{}
+		} else {
+			idle = time.AfterFunc(largeWSReadBufIdleTimeout, func() {
+				r.mu.Lock()
+				defer r.mu.Unlock()
+				r.buf = bytes.Buffer{}
+			})
+		}
 	}
+	r.mu.Unlock()
+
 	mt, rd, err := conn.Reader(ctx)
+	if idle != nil {
+		idle.Stop()
+	}
 	if err != nil {
 		return 0, nil, err
 	}
+
+	// If the idle timer fired, or is about to, it may release the buffer
+	// after this message has been read; the returned bytes stay valid.
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	buf := &r.buf
 	buf.Reset()
 	for {
 		if buf.Available() < bytes.MinRead {
