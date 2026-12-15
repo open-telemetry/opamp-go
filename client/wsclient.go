@@ -329,6 +329,7 @@ func (c *wsClient) tryConnectOnce(ctx context.Context) (retryAfter sharedinterna
 	dialCtx, cancelDial := context.WithTimeout(ctx, defaultHandshakeTimeout)
 	defer cancelDial()
 	dialCtx = context.WithValue(dialCtx, dialTargetKey{}, handshakeURL(c.url))
+	dialCtx = context.WithValue(dialCtx, dialAttemptKey{}, dialCtx)
 	conn, resp, err := websocket.Dial(dialCtx, c.url.String(), &dialOptions)
 	if err != nil {
 		if !c.common.IsStopping() {
@@ -645,15 +646,12 @@ func (c *wsClient) runUntilStopped(ctx context.Context) {
 // handshake. It does not derive from http.DefaultTransport: an application may
 // have replaced that with a RoundTripper of another type, or set dial hooks on
 // it that would bypass the client's proxy and TLS settings. The settings
-// match those of http.DefaultTransport, except that HTTP/2 is disabled, as
-// WebSocket handshakes cannot use it, and that dialing and the TLS handshake
-// may each take up to defaultHandshakeTimeout, as with gorilla/websocket.
+// disable HTTP/2 and keep each HTTP handshake on its own connection.
 func newWSTransport() *http.Transport {
 	return &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           (&net.Dialer{KeepAlive: 30 * time.Second}).DialContext,
-		MaxIdleConns:          100,
-		IdleConnTimeout:       90 * time.Second,
+		DisableKeepAlives:     true,
 		TLSHandshakeTimeout:   defaultHandshakeTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
 		// A non-nil, empty map disables HTTP/2.
@@ -664,21 +662,24 @@ func newWSTransport() *http.Transport {
 // dialWithTimeout returns a dial function that calls dial, or a default
 // net.Dialer if dial is nil, with a context that times out after timeout.
 //
-// The HTTP transport dials with a context that has neither the deadline nor
-// the cancellation of the opening handshake, so that a late connection can
-// still be reused. Without a timeout, a dial function that relies on its
-// context would never give up, and abandoned dials would pile up across
-// connection attempts.
+// http.Transport preserves request values but detaches cancellation from its
+// dial context. Recover the attempt context so a caller's dial hook stops
+// when the opening handshake is canceled.
 func dialWithTimeout(dial func(ctx context.Context, network, addr string) (net.Conn, error), timeout time.Duration) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	if dial == nil {
 		dial = (&net.Dialer{}).DialContext
 	}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if attempt, ok := ctx.Value(dialAttemptKey{}).(context.Context); ok {
+			ctx = attempt
+		}
 		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		return dial(ctx, network, addr)
 	}
 }
+
+type dialAttemptKey struct{}
 
 // dialTargetKey is the context key under which tryConnectOnce passes the URL
 // of the opening handshake, as returned by handshakeURL, to the transport's

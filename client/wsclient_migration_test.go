@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -14,6 +15,45 @@ import (
 
 	"github.com/open-telemetry/opamp-go/client/types"
 )
+
+func TestWSClientStopCancelsDialContext(t *testing.T) {
+	started := make(chan struct{})
+	cancelled := make(chan error, 1)
+	settings := types.StartSettings{
+		OpAMPServerURL: "ws://127.0.0.1:12345",
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			close(started)
+			<-ctx.Done()
+			cancelled <- ctx.Err()
+			return nil, ctx.Err()
+		},
+	}
+	client := NewWebSocket(nil)
+	prepareClient(t, &settings, client)
+	require.NoError(t, client.Start(context.Background(), settings))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stopped := false
+	defer func() {
+		if !stopped {
+			_ = client.Stop(ctx)
+		}
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("dial hook did not start")
+	}
+	err := client.Stop(ctx)
+	stopped = true
+	require.NoError(t, err)
+	select {
+	case err := <-cancelled:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-ctx.Done():
+		t.Fatal("Stop left the dial hook active")
+	}
+}
 
 func TestWSClientOffersConfiguredSubprotocols(t *testing.T) {
 	for _, fromCallback := range []bool{false, true} {
