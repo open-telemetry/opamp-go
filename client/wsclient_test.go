@@ -1,7 +1,9 @@
 package client
 
 import (
+	"bufio"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -1632,4 +1634,55 @@ func TestProxyConnectDialDeadline(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "ping", string(got))
 	})
+}
+
+func TestEnvironmentProxyCredentials(t *testing.T) {
+	tests := []struct {
+		userinfo *url.Userinfo
+		want     string // decoded credentials, "" for no Proxy-Authorization
+	}{
+		{nil, ""},
+		{url.User("user"), ""},
+		{url.UserPassword("user", "secret"), "user:secret"},
+		{url.UserPassword("token", ""), "token:"},
+		{url.UserPassword("", "secret"), ":secret"},
+	}
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%v", tt.userinfo), func(t *testing.T) {
+			// A proxy that records the CONNECT request and accepts it.
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = ln.Close() })
+			headers := make(chan http.Header, 1)
+			go func() {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				req, err := http.ReadRequest(bufio.NewReader(conn))
+				if err != nil {
+					return
+				}
+				headers <- req.Header
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection established\r\n\r\n")
+			}()
+
+			proxyDial, err := newEnvironmentProxyDial(&url.URL{Scheme: "http", User: tt.userinfo, Host: ln.Addr().String()}, (&net.Dialer{}).DialContext)
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			conn, err := proxyDial(ctx, "tcp", "opamp.example.com:80")
+			require.NoError(t, err)
+			_ = conn.Close()
+
+			auth := (<-headers).Values("Proxy-Authorization")
+			if tt.want == "" {
+				assert.Empty(t, auth)
+				return
+			}
+			require.Len(t, auth, 1)
+			assert.Equal(t, "Basic "+base64.StdEncoding.EncodeToString([]byte(tt.want)), auth[0])
+		})
+	}
 }

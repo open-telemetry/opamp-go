@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"net"
 	"net/http"
@@ -716,6 +717,26 @@ func newProxyConnectDial(proxyURL *url.URL, forward dialContextFunc, opts ...dia
 	}, nil
 }
 
+// newEnvironmentProxyDial is newProxyConnectDial for a proxy from the
+// environment. As gorilla/websocket did, it sends the credentials in the proxy
+// URL whenever a password is set, even if the user name or the password is
+// empty; the proxy dialer would only send them if both are non-empty.
+func newEnvironmentProxyDial(proxyURL *url.URL, forward dialContextFunc) (dialContextFunc, error) {
+	var opts []dialer.Option
+	if user := proxyURL.User; user != nil {
+		withoutUser := *proxyURL
+		withoutUser.User = nil
+		proxyURL = &withoutUser
+		if password, ok := user.Password(); ok {
+			credentials := base64.StdEncoding.EncodeToString([]byte(user.Username() + ":" + password))
+			opts = append(opts, dialer.WithProxyConnectHeaders(http.Header{
+				"Proxy-Authorization": []string{"Basic " + credentials},
+			}))
+		}
+	}
+	return newProxyConnectDial(proxyURL, forward, opts...)
+}
+
 // useEnvironmentProxy makes the transport use the proxy that
 // c.proxyFromEnvironment selects for each connection attempt, as
 // gorilla/websocket did. As with an explicit ProxyURL, HTTP and HTTPS proxies
@@ -753,7 +774,7 @@ func (c *wsClient) useEnvironmentProxy() {
 			return forward(ctx, network, addr)
 		}
 		c.common.Logger.Debugf(ctx, "Connecting to %s through proxy %s", addr, proxyURL.Redacted())
-		proxyDial, err := newProxyConnectDial(proxyURL, forward)
+		proxyDial, err := newEnvironmentProxyDial(proxyURL, forward)
 		if err != nil {
 			return nil, err
 		}
