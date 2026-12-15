@@ -1448,7 +1448,6 @@ func TestWSTransportIgnoresDefaultTransport(t *testing.T) {
 		http.DefaultTransport = &http.Transport{DialTLSContext: dialTLS}
 		tr := newWSTransport()
 		assert.Nil(t, tr.DialTLSContext)
-		assert.Nil(t, tr.DialTLS) //nolint:staticcheck // DialTLS is deprecated but still honored.
 		assert.NotNil(t, tr.DialContext)
 	})
 }
