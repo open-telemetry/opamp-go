@@ -1507,3 +1507,56 @@ func TestWSClientUsesEnvironmentProxyThroughConnect(t *testing.T) {
 		})
 	}
 }
+
+func TestWSClientHostHeaderOverride(t *testing.T) {
+	tests := []struct {
+		name     string
+		settings func(*types.StartSettings)
+		wantHost func(endpoint string) string
+	}{{
+		name:     "no override",
+		settings: func(*types.StartSettings) {},
+		wantHost: func(endpoint string) string { return endpoint },
+	}, {
+		name: "Header",
+		settings: func(s *types.StartSettings) {
+			s.Header = http.Header{"Host": []string{"opamp.example.com"}}
+		},
+		wantHost: func(string) string { return "opamp.example.com" },
+	}, {
+		name: "HeaderFunc",
+		settings: func(s *types.StartSettings) {
+			s.HeaderFunc = func(h http.Header) http.Header {
+				h.Set("Host", "func.example.com")
+				return h
+			}
+		},
+		wantHost: func(string) string { return "func.example.com" },
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := internal.StartMockServer(t)
+			t.Cleanup(srv.Close)
+			hosts := make(chan string, 1)
+			srv.SetOnConnect(func(r *http.Request) {
+				select {
+				case hosts <- r.Host:
+				default:
+				}
+			})
+
+			settings := types.StartSettings{OpAMPServerURL: "ws://" + srv.Endpoint}
+			tt.settings(&settings)
+			client := NewWebSocket(nil)
+			startClient(t, settings, client)
+			t.Cleanup(func() { _ = client.Stop(context.Background()) })
+
+			select {
+			case host := <-hosts:
+				assert.Equal(t, tt.wantHost(srv.Endpoint), host)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the client did not connect")
+			}
+		})
+	}
+}

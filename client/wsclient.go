@@ -318,6 +318,9 @@ func (c *wsClient) tryConnectOnce(ctx context.Context) (retryAfter sharedinterna
 	}()
 	dialOptions := c.dialOptions
 	dialOptions.HTTPHeader = c.getHeader()
+	// The HTTP client ignores a Host entry in the header map. Honor it, as
+	// gorilla/websocket did, e.g. for virtual hosting behind an IP address.
+	dialOptions.Host = dialOptions.HTTPHeader.Get("Host")
 	dialCtx, cancelDial := context.WithTimeout(ctx, defaultHandshakeTimeout)
 	defer cancelDial()
 	dialCtx = context.WithValue(dialCtx, dialTargetKey{}, handshakeURL(c.url))
