@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"bytes"
 	"compress/flate"
 	"context"
 	"errors"
@@ -9,6 +10,9 @@ import (
 	"strings"
 	"sync"
 )
+
+// Restore the permessage-deflate suffix and add a final empty block.
+const wsDeflateTail = "\x00\x00\xff\xff\x01\x00\x00\xff\xff"
 
 // Reset to an empty reader before pooling so an idle inflater does not hold a
 // connection's pipe. A reader without ReadByte lets flate retain its buffer.
@@ -38,9 +42,7 @@ func newWSDeflateCheck(ctx context.Context, maxMessageSize int64) *wsDeflateChec
 	finished := make(chan wsDeflateResult, 1)
 	go func() {
 		defer compressed.Close()
-		// Restore the permessage-deflate suffix and add a final empty block.
-		const tail = "\x00\x00\xff\xff\x01\x00\x00\xff\xff"
-		finished <- readWSDeflate(io.MultiReader(compressed, strings.NewReader(tail)), limit)
+		finished <- readWSDeflate(io.MultiReader(compressed, strings.NewReader(wsDeflateTail)), limit)
 	}()
 	go func() {
 		defer close(check.done)
@@ -60,16 +62,41 @@ func newWSDeflateCheck(ctx context.Context, maxMessageSize int64) *wsDeflateChec
 			return
 		}
 
-		// A valid sync-flushed message needs the synthetic tail to finish,
-		// but that tail must not contribute any decoded payload. A truncated
-		// block can otherwise consume those bytes and appear to end normally.
-		strict := <-finished
-		check.err = strict.err
-		if check.err == nil && strict.size != raw.size {
-			check.err = io.ErrUnexpectedEOF
-		}
+		check.err = checkWSDeflateTail(raw, <-finished)
 	}()
 	return check
+}
+
+// checkWSDeflateInline borrows a complete compressed frame from the current
+// transport read. Both comparisons run without pipes or worker goroutines.
+func checkWSDeflateInline(ctx context.Context, payload []byte, maxMessageSize int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	limit := ResolveMaxMessageSize(maxMessageSize)
+	// Like the streaming check, use a source without ReadByte so the pooled
+	// inflater retains its reusable input buffer on reset.
+	raw := readWSDeflate(io.MultiReader(bytes.NewReader(payload)), limit)
+	if limit >= 0 && raw.size > limit {
+		return nil // Coder enforces the limit for wire-produced output.
+	}
+	if !errors.Is(raw.err, io.ErrUnexpectedEOF) {
+		return raw.err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	strict := readWSDeflate(io.MultiReader(bytes.NewReader(payload), strings.NewReader(wsDeflateTail)), limit)
+	return checkWSDeflateTail(raw, strict)
+}
+
+func checkWSDeflateTail(raw, strict wsDeflateResult) error {
+	// A valid sync-flushed message needs the synthetic tail to finish, but
+	// that tail must not contribute any decoded payload.
+	if strict.err == nil && strict.size != raw.size {
+		return io.ErrUnexpectedEOF
+	}
+	return strict.err
 }
 
 type wsDeflateResult struct {

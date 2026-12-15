@@ -9,6 +9,10 @@ import (
 	"strings"
 )
 
+// The inline path borrows bytes from one read and bounds the amount of work
+// that runs synchronously, including when the decoded limit is disabled.
+const wsDeflateInlineLimit = 8 << 10
+
 // wsCompressedReader verifies negotiated no-context-takeover DEFLATE streams.
 // Coder can treat an unexpected EOF from the inflater as a completed message.
 // OpAMP checks the recorded result before delivering each message. Frame bytes
@@ -78,8 +82,25 @@ func (r *wsCompressedReader) validateFrames(p []byte) (int, error) {
 			if !ready {
 				break
 			}
-			if err := r.startFrame(); err != nil {
+			compressed, err := r.startFrame()
+			if err != nil {
 				return pos - 1, err
+			}
+			if compressed {
+				if r.frameFinal && r.payloadLeft <= min(uint64(len(p)-pos), wsDeflateInlineLimit) {
+					end := pos + int(r.payloadLeft)
+					payload := p[pos:end]
+					r.toggleMask(payload)
+					err := checkWSDeflateInline(r.ctx, payload, r.maxMessageSize)
+					r.toggleMask(payload)
+					r.payloadLeft = 0
+					pos = end
+					if err != nil {
+						return pos, r.invalidDeflate(err)
+					}
+					continue
+				}
+				r.check = newWSDeflateCheck(r.ctx, r.maxMessageSize)
 			}
 		}
 
@@ -93,15 +114,18 @@ func (r *wsCompressedReader) validateFrames(p []byte) (int, error) {
 			err := r.check.finish()
 			r.check = nil
 			if err != nil {
-				r.invalidMessage = r.message
-				// Pass the complete frame so Coder never passes partially
-				// read, still-masked bytes to its inflater. The message check
-				// catches the recorded error even if Coder reports success.
-				return pos, wsDeflateError{cause: err}
+				return pos, r.invalidDeflate(err)
 			}
 		}
 	}
 	return len(p), nil
+}
+
+func (r *wsCompressedReader) invalidDeflate(err error) error {
+	// Pass the complete frame so Coder unmasks its bytes. The message check
+	// catches the recorded error even if Coder reports success.
+	r.invalidMessage = r.message
+	return wsDeflateError{cause: err}
 }
 
 func (r *wsCompressedReader) checkMessage(message uint64) error {
@@ -135,10 +159,10 @@ func (r *wsCompressedReader) readHeader(p []byte) (int, bool) {
 	return consumed + n, r.headerLen == headerSize
 }
 
-func (r *wsCompressedReader) startFrame() error {
+func (r *wsCompressedReader) startFrame() (compressed bool, err error) {
 	masked := r.header[1]&0x80 != 0
 	if masked != r.clientFrames {
-		return errors.New("invalid WebSocket frame masking")
+		return false, errors.New("invalid WebSocket frame masking")
 	}
 	r.payloadLeft = uint64(r.header[1] & 0x7f)
 	switch r.payloadLeft {
@@ -147,7 +171,7 @@ func (r *wsCompressedReader) startFrame() error {
 	case 127:
 		r.payloadLeft = binary.BigEndian.Uint64(r.header[2:10])
 		if r.payloadLeft>>63 != 0 {
-			return errors.New("invalid WebSocket frame length")
+			return false, errors.New("invalid WebSocket frame length")
 		}
 	}
 	if masked {
@@ -166,11 +190,9 @@ func (r *wsCompressedReader) startFrame() error {
 			r.check.abort()
 			r.check = nil
 		}
-		if r.header[0]&0x40 != 0 {
-			r.check = newWSDeflateCheck(r.ctx, r.maxMessageSize)
-		}
+		return r.header[0]&0x40 != 0, nil
 	}
-	return nil
+	return false, nil
 }
 
 func (r *wsCompressedReader) checkPayload(p []byte) {
@@ -179,14 +201,18 @@ func (r *wsCompressedReader) checkPayload(p []byte) {
 		return
 	}
 	// Restore the masked bytes after the verifier has consumed them.
-	for i := range p {
-		p[i] ^= r.mask[(r.maskOffset+i)%len(r.mask)]
-	}
+	r.toggleMask(p)
 	r.check.write(p)
-	for i := range p {
-		p[i] ^= r.mask[(r.maskOffset+i)%len(r.mask)]
-	}
+	r.toggleMask(p)
 	r.maskOffset = (r.maskOffset + len(p)) % len(r.mask)
+}
+
+func (r *wsCompressedReader) toggleMask(p []byte) {
+	if r.clientFrames {
+		for i := range p {
+			p[i] ^= r.mask[(r.maskOffset+i)%len(r.mask)]
+		}
+	}
 }
 
 // Do not expose the inflater's EOF to Coder's errors.Is checks. The OpAMP
