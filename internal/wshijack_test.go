@@ -1,11 +1,15 @@
 package internal
 
 import (
+	"bufio"
+	"context"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/coder/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -45,4 +49,36 @@ func TestHijackRecorderNotSupported(t *testing.T) {
 	_, _, err := rec.Hijack()
 	assert.ErrorIs(t, err, http.ErrNotSupported)
 	assert.Nil(t, rec.Conn())
+}
+
+// bufferedStatusWriter buffers the status code until WriteHeaderNow, as gin's
+// response writer does.
+type bufferedStatusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *bufferedStatusWriter) WriteHeader(code int) { w.status = code }
+
+func (w *bufferedStatusWriter) WriteHeaderNow() { w.ResponseWriter.WriteHeader(w.status) }
+
+func (w *bufferedStatusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return http.NewResponseController(w.ResponseWriter).Hijack()
+}
+
+func TestHijackRecorderUpgradesBufferedStatusWriter(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(NewHijackRecorder(&bufferedStatusWriter{ResponseWriter: w}), r, nil)
+		if err != nil {
+			return
+		}
+		_ = conn.CloseNow()
+	}))
+	t.Cleanup(srv.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, srv.URL, nil)
+	require.NoError(t, err, "the 101 response was not written before the connection was hijacked")
+	_ = conn.CloseNow()
 }

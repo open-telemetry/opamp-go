@@ -30,6 +30,17 @@ func (h *HijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return conn, brw, err
 }
 
+// WriteHeaderNow writes the status code passed to WriteHeader if the wrapped
+// http.ResponseWriter buffers it until then, as gin's does. Such a writer must
+// write the status before it is hijacked, so github.com/coder/websocket calls
+// WriteHeaderNow during the upgrade when the writer has it, and this wrapper
+// must not hide it.
+func (h *HijackRecorder) WriteHeaderNow() {
+	if w, ok := h.ResponseWriter.(interface{ WriteHeaderNow() }); ok {
+		w.WriteHeaderNow()
+	}
+}
+
 // Unwrap returns the wrapped http.ResponseWriter.
 func (h *HijackRecorder) Unwrap() http.ResponseWriter {
 	return h.ResponseWriter
