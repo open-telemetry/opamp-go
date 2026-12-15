@@ -1560,3 +1560,76 @@ func TestWSClientHostHeaderOverride(t *testing.T) {
 		})
 	}
 }
+
+func TestProxyConnectDialDeadline(t *testing.T) {
+	t.Run("unresponsive proxy", func(t *testing.T) {
+		// A proxy that accepts connections but never answers CONNECT.
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				t.Cleanup(func() { _ = conn.Close() })
+			}
+		}()
+
+		proxyDial, err := newProxyConnectDial(&url.URL{Scheme: "http", Host: ln.Addr().String()}, (&net.Dialer{}).DialContext)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			conn, err := proxyDial(ctx, "tcp", "opamp.example.com:80")
+			if conn != nil {
+				_ = conn.Close()
+			}
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			assert.Error(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("the dial did not give up at the context's deadline")
+		}
+	})
+
+	t.Run("deadline cleared after CONNECT", func(t *testing.T) {
+		// An echo server reached through the tunnel.
+		echo, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = echo.Close() })
+		go func() {
+			conn, err := echo.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = io.Copy(conn, conn)
+		}()
+		proxyServer, connected := startConnectProxy(t)
+		proxyURL, err := url.Parse(proxyServer.URL)
+		require.NoError(t, err)
+
+		proxyDial, err := newProxyConnectDial(proxyURL, (&net.Dialer{}).DialContext)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		conn, err := proxyDial(ctx, "tcp", echo.Addr().String())
+		require.NoError(t, err)
+		defer conn.Close()
+		assert.True(t, connected.Load())
+
+		// Past the dial deadline, the tunnel still works.
+		time.Sleep(200 * time.Millisecond)
+		_, err = conn.Write([]byte("ping"))
+		require.NoError(t, err)
+		got := make([]byte, 4)
+		_, err = io.ReadFull(conn, got)
+		require.NoError(t, err)
+		assert.Equal(t, "ping", string(got))
+	})
+}

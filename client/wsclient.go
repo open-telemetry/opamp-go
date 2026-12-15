@@ -675,6 +675,47 @@ func (f dialContextFunc) DialContext(ctx context.Context, network, addr string) 
 	return f(ctx, network, addr)
 }
 
+// newProxyConnectDial returns a dial function that connects through the HTTP
+// or HTTPS proxy at proxyURL with a CONNECT request, reaching the proxy with
+// forward.
+//
+// The proxy dialer uses its context only to connect to the proxy, so the
+// connection to the proxy gets the context's deadline, as with
+// gorilla/websocket, until the tunnel is established: a proxy that accepts the
+// connection but never answers cannot block the dial forever.
+func newProxyConnectDial(proxyURL *url.URL, forward dialContextFunc, opts ...dialer.Option) (dialContextFunc, error) {
+	withDeadline := dialContextFunc(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := forward(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		if deadline, ok := ctx.Deadline(); ok {
+			if err := conn.SetDeadline(deadline); err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
+		}
+		return conn, nil
+	})
+	proxyDialer, err := dialer.NewProxyConnectDialer(proxyURL, withDeadline, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := proxyDialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		// The tunnel is established; the opening handshake and the WebSocket
+		// connection set their own deadlines.
+		if err := conn.SetDeadline(time.Time{}); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		return conn, nil
+	}, nil
+}
+
 // useEnvironmentProxy makes the transport use the proxy that
 // c.proxyFromEnvironment selects for each connection attempt, as
 // gorilla/websocket did. As with an explicit ProxyURL, HTTP and HTTPS proxies
@@ -712,11 +753,11 @@ func (c *wsClient) useEnvironmentProxy() {
 			return forward(ctx, network, addr)
 		}
 		c.common.Logger.Debugf(ctx, "Connecting to %s through proxy %s", addr, proxyURL.Redacted())
-		proxyDialer, err := dialer.NewProxyConnectDialer(proxyURL, forward)
+		proxyDial, err := newProxyConnectDial(proxyURL, forward)
 		if err != nil {
 			return nil, err
 		}
-		return proxyDialer.DialContext(ctx, network, addr)
+		return proxyDial(ctx, network, addr)
 	}
 }
 
@@ -750,11 +791,11 @@ func (c *wsClient) useProxy(proxy string, headers http.Header, cfg *tls.Config) 
 			// TLS settings for the connection to the proxy itself.
 			opts = append(opts, dialer.WithTLS(cfg))
 		}
-		proxyDialer, err := dialer.NewProxyConnectDialer(proxyURL, &net.Dialer{}, opts...)
+		proxyDial, err := newProxyConnectDial(proxyURL, (&net.Dialer{}).DialContext, opts...)
 		if err != nil {
 			return err
 		}
-		c.transport.DialContext = proxyDialer.DialContext
+		c.transport.DialContext = proxyDial
 	default: // catches socks5
 		c.transport.Proxy = http.ProxyURL(proxyURL)
 	}
