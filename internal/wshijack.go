@@ -15,6 +15,26 @@ type HijackRecorder struct {
 	conn net.Conn
 }
 
+// CanHijack reports whether w, or a writer in its Unwrap chain, implements
+// http.Hijacker, the same way github.com/coder/websocket looks for it.
+//
+// A HijackRecorder always implements http.Hijacker, and the WebSocket library
+// writes the 101 response before it hijacks the connection. Wrap only writers
+// for which CanHijack is true, so that an upgrade that cannot succeed is
+// rejected before a 101 response is sent.
+func CanHijack(w http.ResponseWriter) bool {
+	for {
+		switch t := w.(type) {
+		case http.Hijacker:
+			return true
+		case interface{ Unwrap() http.ResponseWriter }:
+			w = t.Unwrap()
+		default:
+			return false
+		}
+	}
+}
+
 // NewHijackRecorder returns a HijackRecorder wrapping w.
 func NewHijackRecorder(w http.ResponseWriter) *HijackRecorder {
 	return &HijackRecorder{ResponseWriter: w}

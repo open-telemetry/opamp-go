@@ -235,7 +235,11 @@ func (s *server) httpHandler(w http.ResponseWriter, req *http.Request) {
 	// No, it is a WebSocket. Upgrade it. Record the hijacked network
 	// connection, as the WebSocket library does not expose it.
 	hijackRecorder := internal.NewHijackRecorder(w)
-	conn, err := websocket.Accept(hijackRecorder, req, s.wsAcceptOptions)
+	var acceptWriter http.ResponseWriter = w
+	if internal.CanHijack(w) {
+		acceptWriter = hijackRecorder
+	}
+	conn, err := websocket.Accept(acceptWriter, req, s.wsAcceptOptions)
 	if err != nil {
 		s.logger.Errorf(req.Context(), "Cannot upgrade HTTP connection to WebSocket: %v", err)
 		return

@@ -1359,6 +1359,32 @@ func TestConnectionAllowsConcurrentWrites(t *testing.T) {
 	}
 }
 
+func TestServerRejectsUpgradeWithoutHijacker(t *testing.T) {
+	// Middleware that hides the http.Hijacker of the response writer.
+	hidingMiddleware := func(handler http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handler.ServeHTTP(struct{ http.ResponseWriter }{w}, r)
+		})
+	}
+	callbacks := types.Callbacks{
+		OnConnecting: func(request *http.Request) types.ConnectionResponse {
+			return types.ConnectionResponse{Accept: true}
+		},
+	}
+	settings := &StartSettings{
+		HTTPMiddleware: hidingMiddleware,
+		Settings:       Settings{Callbacks: callbacks},
+	}
+	srv := startServer(t, settings)
+	defer srv.Stop(context.Background())
+
+	conn, resp, err := dialClient(settings)
+	require.Error(t, err)
+	assert.Nil(t, conn)
+	require.NotNil(t, resp)
+	assert.Equal(t, http.StatusNotImplemented, resp.StatusCode, "the upgrade is rejected without a 101 response")
+}
+
 func TestServerCallsHTTPMiddlewareOverWebsocket(t *testing.T) {
 	middlewareCalled := int32(0)
 

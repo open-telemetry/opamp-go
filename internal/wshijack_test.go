@@ -51,6 +51,19 @@ func TestHijackRecorderNotSupported(t *testing.T) {
 	assert.Nil(t, rec.Conn())
 }
 
+func TestCanHijack(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.True(t, CanHijack(w))
+		assert.True(t, CanHijack(NewHijackRecorder(w)), "found through Unwrap")
+		assert.False(t, CanHijack(struct{ http.ResponseWriter }{w}), "hidden by a wrapper without Unwrap")
+	}))
+	t.Cleanup(srv.Close)
+	resp, err := http.Get(srv.URL)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	assert.False(t, CanHijack(httptest.NewRecorder()))
+}
+
 // bufferedStatusWriter buffers the status code until WriteHeaderNow, as gin's
 // response writer does.
 type bufferedStatusWriter struct {
