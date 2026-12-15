@@ -40,10 +40,6 @@ func NewHTTP(logger types.Logger) *httpClient {
 
 // Start implements OpAMPClient.Start.
 func (c *httpClient) Start(ctx context.Context, settings types.StartSettings) error {
-	// Messages for other agents cannot be sent over HTTP (see SendRawMessage), so none are
-	// delivered for them either.
-	settings.Callbacks.OnOtherAgentMessage = nil
-
 	if err := c.common.PrepareStart(ctx, settings); err != nil {
 		return err
 	}
@@ -151,11 +147,6 @@ func (c *httpClient) SetFlags(flags protobufs.AgentToServerFlags) {
 // SendCustomMessage implements OpAMPClient.SendCustomMessage.
 func (c *httpClient) SendCustomMessage(message *protobufs.CustomMessage) (messageSendingChannel chan struct{}, err error) {
 	return c.common.SendCustomMessage(message)
-}
-
-// SendRawMessage implements OpAMPClient.SendRawMessage.
-func (c *httpClient) SendRawMessage(context.Context, *protobufs.AgentToServer) error {
-	return types.ErrRawSendNotSupported
 }
 
 // SetAvailableComponents implements OpAMPClient.SetAvailableComponents

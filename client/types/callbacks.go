@@ -89,35 +89,19 @@ type Callbacks struct {
 	// to avoid blocking the OpAMPClient.
 	OnMessage func(ctx context.Context, msg *MessageData)
 
-	// OnOtherAgentMessage, if set, lets a proxy receive the messages for the agents that it
-	// serves over this client's connection (see OpAMPClient.SendRawMessage). It is called
-	// for a received ServerToAgent that is not the client's own, and the client does not
-	// process such a message. If it is nil, every received message is processed as the
-	// client's own. WebSocket only: the HTTP client ignores it.
+	// OnOtherAgentMessage, if set, receives the messages for other agents that a proxy
+	// serves over this client's WebSocket connection, and sends for with the WebSocket
+	// client's SendRawMessage. The client does not process these messages. The proxy passes
+	// them on, or drops them if it does not know the agent. Like OnMessage, it should
+	// return quickly.
 	//
-	// A message is the client's own when its instance uid is not set, is the client's
-	// instance uid, or is an instance uid that the client used earlier on the same
-	// connection, before the Server assigned it a new one. Messages for an earlier uid can
-	// be under way when the uid changes.
-	//
-	// Every other message is delivered here, whether or not the proxy knows the agent. The
-	// proxy passes it on, or drops it when the agent is unknown or gone. A proxy must not
-	// serve an agent with an instance uid that the client uses, or has used on the
-	// connection. The proxy knows these from StartSettings.InstanceUid and from the
-	// AgentIdentification in MessageData.
-	//
-	// The Server must set the instance uid on every message for a served agent, and must
+	// A message is for another agent when its instance uid is set and is neither the
+	// client's instance uid nor one that the client used earlier on the same connection.
+	// So the proxy must not serve an agent with one of these uids, and the Server must
 	// address an AgentIdentification to the instance uid that the agent has used so far, as
-	// the specification requires. An AgentIdentification for the client that is addressed
-	// to the new instance uid is delivered here like any message for an unknown agent, and
-	// the client does not adopt the uid.
+	// the specification requires.
 	//
-	// After an UNAVAILABLE ErrorResponse for the client that says when to retry, the client
-	// closes the connection and discards what it still receives on it, also for other
-	// agents.
-	//
-	// Like OnMessage, it is called on the goroutine that receives messages, so the client
-	// processes nothing else until it returns.
+	// If it is nil, every message is processed as the client's own.
 	OnOtherAgentMessage func(ctx context.Context, msg *protobufs.ServerToAgent)
 
 	// OnOpampConnectionSettings is called when the Agent receives an OpAMP

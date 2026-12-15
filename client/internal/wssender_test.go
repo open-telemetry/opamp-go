@@ -14,7 +14,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/open-telemetry/opamp-go/client/types"
 	sharedinternal "github.com/open-telemetry/opamp-go/internal"
 	"github.com/open-telemetry/opamp-go/protobufs"
 )
@@ -231,53 +230,4 @@ func TestWSSenderMessageSizeLimit(t *testing.T) {
 	})
 
 	assert.ErrorContains(t, err, "websocket message too large")
-}
-
-// While another write holds the write turn, a raw send gives up when its context ends, and
-// the client's own message stays pending and is written later.
-func TestWSSenderWaitsForWriteTurn(t *testing.T) {
-	srv := StartMockServer(t)
-	t.Cleanup(srv.Close)
-	var ownSeen atomic.Int64
-	srv.SetOnMessage(func(m *protobufs.AgentToServer) *protobufs.ServerToAgent {
-		if m.Health != nil {
-			ownSeen.Add(1)
-		}
-		return nil
-	})
-
-	conn, _, err := websocket.DefaultDialer.DialContext(context.Background(), "ws://"+srv.Endpoint, nil)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = conn.Close() })
-
-	sender := NewSender(&sharedinternal.NopLogger{})
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	require.NoError(t, sender.Start(ctx, conn))
-
-	raw := &protobufs.AgentToServer{InstanceUid: []byte("0123456789abcdef")}
-	require.NoError(t, sender.SendRaw(context.Background(), raw))
-
-	sender.writeTurn <- struct{}{} // another write is in progress
-
-	waitCtx, cancelWait := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancelWait()
-	assert.ErrorIs(t, sender.SendRaw(waitCtx, raw), context.DeadlineExceeded)
-
-	sender.NextMessage().Update(func(msg *protobufs.AgentToServer) {
-		msg.Health = &protobufs.ComponentHealth{Healthy: true}
-	})
-	assert.ErrorIs(t, sender.sendNextMessage(waitCtx), context.DeadlineExceeded)
-	assert.Zero(t, ownSeen.Load())
-
-	<-sender.writeTurn // the other write is done; the run loop writes the pending message
-	assert.Eventually(t, func() bool { return ownSeen.Load() == 1 }, 3*time.Second, 10*time.Millisecond)
-
-	cancel()
-	select {
-	case <-sender.IsStopped():
-	case <-time.After(3 * time.Second):
-		t.Fatal("sender did not stop")
-	}
-	assert.ErrorIs(t, sender.SendRaw(context.Background(), raw), types.ErrRawSendNotConnected)
 }

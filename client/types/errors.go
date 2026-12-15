@@ -14,13 +14,6 @@ var (
 	// message has been sent.
 	ErrCustomMessagePending = errors.New("custom message already set")
 
-	// ErrRawSendNotSupported is returned by SendRawMessage on transports that cannot send it (HTTP).
-	ErrRawSendNotSupported = errors.New("SendRawMessage is not supported by this client")
-
-	// ErrRawSendNotConnected is returned by SendRawMessage when there is no connection that
-	// accepts raw messages. See OpAMPClient.SendRawMessage.
-	ErrRawSendNotConnected = errors.New("SendRawMessage: client is not connected")
-
 	// ErrReportsAvailableComponentsNotSet is returned by SetAvailableComponents without the ReportsAvailableComponents capability set
 	ErrReportsAvailableComponentsNotSet = errors.New("ReportsAvailableComponents capability is not set")
 

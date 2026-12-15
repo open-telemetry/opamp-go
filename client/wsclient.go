@@ -207,12 +207,23 @@ func (c *wsClient) SendCustomMessage(message *protobufs.CustomMessage) (messageS
 	return c.common.SendCustomMessage(message)
 }
 
-var errRawSendNoInstanceUid = errors.New("SendRawMessage: message has no instance uid")
-
-// SendRawMessage implements OpAMPClient.SendRawMessage.
+// SendRawMessage sends msg, a message of another agent, as it is on the client's
+// connection. It is for a proxy that serves other agents over this connection; the Server's
+// messages for them go to Callbacks.OnOtherAgentMessage. The client does not change msg or
+// its own state.
+//
+// msg must carry the agent's instance uid. A message without one is rejected, because the
+// Server's reply to it would be processed as the client's own.
+//
+// msg is written by the goroutine that writes the client's own messages. On each
+// connection, that goroutine starts after the client's first message. SendRawMessage
+// returns when msg is taken for writing, or with ctx.Err() if ctx ends first. While the
+// client is not connected, including after Stop, it waits. Like the client's own messages,
+// msg can be lost if the connection drops; the Server then sees a gap in the agent's
+// sequence numbers and asks the agent for its full state.
 func (c *wsClient) SendRawMessage(ctx context.Context, msg *protobufs.AgentToServer) error {
 	if len(msg.GetInstanceUid()) == 0 {
-		return errRawSendNoInstanceUid
+		return errors.New("SendRawMessage: msg has no instance uid")
 	}
 	return c.sender.SendRaw(ctx, msg)
 }

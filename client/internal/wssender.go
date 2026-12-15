@@ -3,7 +3,6 @@ package internal
 import (
 	"context"
 	"errors"
-	"net"
 	"sync/atomic"
 	"time"
 
@@ -18,11 +17,6 @@ import (
 const (
 	defaultSendCloseMessageTimeout = 5 * time.Second
 	defaultHeartbeatIntervalMs     = 30 * 1000
-
-	// minRawWriteTimeout is the least time that a raw write gets once it has started,
-	// however close the deadline of its context is. A write on a healthy connection takes
-	// far less, and a write that times out costs the connection.
-	minRawWriteTimeout = time.Second
 )
 
 // WSSender implements the WebSocket client's sending portion of OpAMP protocol.
@@ -32,13 +26,6 @@ type WSSender struct {
 	logger         types.Logger
 	maxMessageSize int64
 
-	// writeTurn is held for every message written on a connection. It is a channel and not
-	// a mutex so that a writer can stop waiting for it when its context ends.
-	writeTurn chan struct{}
-	// rawConn is the connection that SendRaw writes on. It is set once the client's own
-	// first message on a connection is written, and cleared when the sender stops.
-	rawConn atomic.Pointer[websocket.Conn]
-
 	// Indicates that the sender has fully stopped.
 	stopped chan struct{}
 	err     error
@@ -46,6 +33,10 @@ type WSSender struct {
 	heartbeatIntervalUpdated chan struct{}
 	heartbeatIntervalMs      atomic.Int64
 	heartbeatTimer           *time.Timer
+
+	// rawMessages passes the messages of SendRaw to the goroutine that writes the
+	// client's own messages, so that one goroutine does all the writing.
+	rawMessages chan *protobufs.AgentToServer
 }
 
 // NewSender creates a new Sender that uses WebSocket to send
@@ -53,10 +44,10 @@ type WSSender struct {
 func NewSender(logger types.Logger) *WSSender {
 	s := &WSSender{
 		logger:                   logger,
-		writeTurn:                make(chan struct{}, 1),
 		heartbeatIntervalUpdated: make(chan struct{}, 1),
 		heartbeatTimer:           time.NewTimer(0),
 		SenderCommon:             NewSenderCommon(),
+		rawMessages:              make(chan *protobufs.AgentToServer),
 	}
 	s.heartbeatIntervalMs.Store(defaultHeartbeatIntervalMs)
 	s.maxMessageSize = internal.DefaultMaxMessageSize
@@ -69,15 +60,11 @@ func NewSender(logger types.Logger) *WSSender {
 func (s *WSSender) Start(ctx context.Context, conn *websocket.Conn) error {
 	s.conn = conn
 	err := s.sendNextMessage(ctx)
-	if err == nil {
-		// Only now, so that the client's own message is the first one on the connection.
-		s.rawConn.Store(conn)
-	}
 
 	// Run the sender in the background.
 	s.stopped = make(chan struct{})
 	s.err = nil
-	go s.run(ctx, conn)
+	go s.run(ctx)
 
 	return err
 }
@@ -133,11 +120,12 @@ func (s *WSSender) shouldSendHeartbeat() <-chan time.Time {
 	return nil
 }
 
-func (s *WSSender) run(ctx context.Context, conn *websocket.Conn) {
+func (s *WSSender) run(ctx context.Context) {
+	heartbeat := s.shouldSendHeartbeat()
 out:
 	for {
 		select {
-		case <-s.shouldSendHeartbeat():
+		case <-heartbeat:
 			s.NextMessage().Update(func(msg *protobufs.AgentToServer) {})
 			s.ScheduleSend()
 		case <-s.heartbeatIntervalUpdated:
@@ -149,20 +137,24 @@ out:
 					break out
 				}
 			}
+		case msg := <-s.rawMessages:
+			if err := s.sendMessage(ctx, msg); err != nil {
+				if isConnectionResetError(err) {
+					s.err = err
+					break out
+				}
+			}
+			// A message of another agent is not the client's heartbeat, so the
+			// heartbeat timer keeps running.
+			continue
 
 		case <-ctx.Done():
-			// No raw message is accepted from here on.
-			s.rawConn.CompareAndSwap(conn, nil)
-
 			select {
 			// If there is a pending message, we will try to send it before closing the connection.
 			case <-s.hasPendingMessage:
 				stopCtx, cancel := context.WithTimeout(context.Background(), defaultSendCloseMessageTimeout)
 				defer cancel()
-				if err := s.sendNextMessage(stopCtx); errors.Is(err, context.DeadlineExceeded) {
-					// A raw write held the write turn all that time: it is stuck.
-					failRawWrite(conn)
-				}
+				_ = s.sendNextMessage(stopCtx)
 			default:
 			}
 
@@ -171,20 +163,26 @@ out:
 			}
 			break out
 		}
+		heartbeat = s.shouldSendHeartbeat()
 	}
 
 	s.heartbeatTimer.Stop()
-	// SendRaw reports ErrRawSendNotConnected until the next connection.
-	s.rawConn.CompareAndSwap(conn, nil)
-	failRawWrite(conn)
 	close(s.stopped)
 }
 
-// failRawWrite makes a raw write that is stuck in conn fail now. The sender calls it when it
-// is done with conn. Without it, a stuck raw write that was made in a callback would keep
-// the receiver, and so the client, from stopping.
-func failRawWrite(conn *websocket.Conn) {
-	_ = conn.NetConn().SetWriteDeadline(time.Now())
+// SendRaw passes msg to the goroutine that writes the client's own messages. It returns
+// when that goroutine has taken msg, or with ctx.Err() if ctx ends first. While the client
+// is not connected, that goroutine is not running and SendRaw waits.
+func (s *WSSender) SendRaw(ctx context.Context, msg *protobufs.AgentToServer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case s.rawMessages <- msg:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (s *WSSender) sendCloseMessage() error {
@@ -196,73 +194,12 @@ func (s *WSSender) sendCloseMessage() error {
 }
 
 func (s *WSSender) sendNextMessage(ctx context.Context) error {
-	// The turn is taken before the message is taken out, so that a message is not lost when
-	// ctx ends during the wait. It stays pending for the next attempt.
-	if err := s.takeWriteTurn(ctx); err != nil {
-		s.ScheduleSend()
-		return err
-	}
-	defer func() { <-s.writeTurn }()
-
 	msgToSend := s.nextMessage.PopPending()
 	if msgToSend != nil && !proto.Equal(msgToSend, &protobufs.AgentToServer{}) {
 		// There is a pending message and the message has some fields populated.
 		return s.sendMessage(ctx, msgToSend)
 	}
 	return nil
-}
-
-// takeWriteTurn waits for the turn to write on the connection, or for ctx to end. A free turn
-// is taken even when ctx has ended.
-func (s *WSSender) takeWriteTurn(ctx context.Context) error {
-	select {
-	case s.writeTurn <- struct{}{}:
-		return nil
-	default:
-	}
-	select {
-	case s.writeTurn <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-// SendRaw writes msg as-is on the current connection. It does not touch NextMessage
-// (pending state, instance uid, capabilities, sequence number).
-//
-// ctx bounds the wait for other writes to finish. A deadline on ctx also bounds the write,
-// to no less than minRawWriteTimeout. A write that times out leaves the WebSocket unusable
-// for further writes, so the connection is closed and the client reconnects.
-func (s *WSSender) SendRaw(ctx context.Context, msg *protobufs.AgentToServer) error {
-	if err := s.takeWriteTurn(ctx); err != nil {
-		return err
-	}
-	defer func() { <-s.writeTurn }()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	conn := s.rawConn.Load()
-	if conn == nil {
-		return types.ErrRawSendNotConnected
-	}
-	deadline, hasDeadline := ctx.Deadline()
-	if hasDeadline {
-		if earliest := time.Now().Add(minRawWriteTimeout); deadline.Before(earliest) {
-			deadline = earliest
-		}
-		_ = conn.SetWriteDeadline(deadline)
-	}
-	err := internal.WriteWSMessage(conn, msg, s.maxMessageSize)
-	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
-		_ = conn.Close()
-		return err
-	}
-	if hasDeadline {
-		_ = conn.SetWriteDeadline(time.Time{})
-	}
-	return err
 }
 
 func (s *WSSender) sendMessage(ctx context.Context, msg *protobufs.AgentToServer) error {
