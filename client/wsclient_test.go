@@ -1776,3 +1776,45 @@ func TestExplicitHTTPSProxyUsesTLSConfig(t *testing.T) {
 	defer conn.Close()
 	assert.True(t, connected.Load())
 }
+
+// When the receiver stops first, the client must still send a close message
+// before closing the connection.
+func TestWSClientSendsCloseMessageWhenReceiverStops(t *testing.T) {
+	closeErr := make(chan error, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		if _, _, err := conn.Read(r.Context()); err != nil {
+			return
+		}
+		// A text message stops the client's receiver.
+		if err := conn.Write(r.Context(), websocket.MessageText, []byte("not OpAMP")); err != nil {
+			return
+		}
+		for {
+			if _, _, err := conn.Read(r.Context()); err != nil {
+				closeErr <- err
+				return
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := NewWebSocket(nil)
+	t.Cleanup(func() { _ = client.Stop(context.Background()) })
+	require.NoError(t, client.SetAgentDescription(createAgentDescr()))
+	require.NoError(t, client.Start(context.Background(), types.StartSettings{
+		OpAMPServerURL: "ws" + strings.TrimPrefix(srv.URL, "http"),
+		InstanceUid:    genNewInstanceUid(t),
+	}))
+
+	select {
+	case err := <-closeErr:
+		assert.Equal(t, websocket.StatusNormalClosure, websocket.CloseStatus(err), "%v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the connection was not closed")
+	}
+}

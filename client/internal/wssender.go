@@ -30,6 +30,9 @@ type WSSender struct {
 	// Indicates that the sender has fully stopped.
 	stopped chan struct{}
 	err     error
+	// Closed when the closing handshake started by the sender is done, or
+	// when the sender stopped without starting one.
+	closed chan struct{}
 
 	heartbeatIntervalUpdated chan struct{}
 	heartbeatIntervalMs      atomic.Int64
@@ -59,6 +62,7 @@ func (s *WSSender) Start(ctx context.Context, conn *websocket.Conn) error {
 
 	// Run the sender in the background.
 	s.stopped = make(chan struct{})
+	s.closed = make(chan struct{})
 	s.err = nil
 	go s.run(ctx)
 
@@ -68,6 +72,14 @@ func (s *WSSender) Start(ctx context.Context, conn *websocket.Conn) error {
 // IsStopped returns a channel that's closed when the sender is stopped.
 func (s *WSSender) IsStopped() <-chan struct{} {
 	return s.stopped
+}
+
+// IsClosed returns a channel that's closed when the closing handshake that the
+// sender starts when it stops is done, or right after IsStopped if the sender
+// stopped without starting one. Close the connection only after that, or the
+// close message may not have been sent.
+func (s *WSSender) IsClosed() <-chan struct{} {
+	return s.closed
 }
 
 // StoppingErr returns an error if there was a problem with stopping the sender.
@@ -117,6 +129,7 @@ func (s *WSSender) shouldSendHeartbeat() <-chan time.Time {
 }
 
 func (s *WSSender) run(ctx context.Context) {
+	closing := false
 out:
 	for {
 		select {
@@ -150,10 +163,14 @@ out:
 			}
 
 			s.startClosingHandshake(ctx)
+			closing = true
 			break out
 		}
 	}
 
+	if !closing {
+		close(s.closed)
+	}
 	s.heartbeatTimer.Stop()
 	close(s.stopped)
 }
@@ -165,6 +182,7 @@ out:
 func (s *WSSender) startClosingHandshake(ctx context.Context) {
 	conn := s.conn
 	go func() {
+		defer close(s.closed)
 		err := conn.Close(websocket.StatusNormalClosure, "Normal closure")
 		if err != nil && !errors.Is(err, net.ErrClosed) {
 			s.logger.Debugf(context.WithoutCancel(ctx), "WebSocket closing handshake did not complete: %v", err)

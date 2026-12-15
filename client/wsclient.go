@@ -474,6 +474,14 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 		res.connectionFailed = c.common.PayloadTrustEnabled()
 		return
 	}
+	// Once the sender has stopped, let the closing handshake it started send
+	// the close message before the deferred CloseNow closes the connection.
+	defer func() {
+		select {
+		case <-c.sender.IsClosed():
+		case <-time.After(c.connShutdownTimeout):
+		}
+	}()
 
 	// First status report sent. Now loop to receive and process messages.
 	payloadVerifier, tofuEnroller := c.common.PayloadTrust()
