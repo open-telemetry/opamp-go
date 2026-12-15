@@ -1108,10 +1108,12 @@ func TestWSClientUseProxy(t *testing.T) {
 	}
 }
 
-func TestWSClientUseHTTPProxy(t *testing.T) {
-	var connected atomic.Bool
+// startConnectProxy starts an HTTP proxy that only allows CONNECT. connected
+// is set when a client tunnels through it.
+func startConnectProxy(t *testing.T) (proxyServer *httptest.Server, connected *atomic.Bool) {
+	connected = new(atomic.Bool)
 	// HTTPS Connect proxy, no auth required
-	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	proxyServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		t.Logf("Request: %+v", req)
 		if req.Method != http.MethodConnect {
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -1155,6 +1157,11 @@ func TestWSClientUseHTTPProxy(t *testing.T) {
 		wg.Wait()
 	}))
 	t.Cleanup(proxyServer.Close)
+	return proxyServer, connected
+}
+
+func TestWSClientUseHTTPProxy(t *testing.T) {
+	proxyServer, connected := startConnectProxy(t)
 	t.Logf("Proxy server: %s", proxyServer.URL)
 
 	var serverConnected atomic.Bool
@@ -1462,4 +1469,41 @@ func TestWSClientBoundsDialAndTLSHandshake(t *testing.T) {
 		t.Fatal("DialContext was not called")
 	}
 	assert.Equal(t, defaultHandshakeTimeout, client.transport.TLSHandshakeTimeout)
+}
+
+func TestWSClientUsesEnvironmentProxyThroughConnect(t *testing.T) {
+	for _, useProxy := range []bool{true, false} {
+		t.Run(fmt.Sprintf("proxy selected=%v", useProxy), func(t *testing.T) {
+			proxyServer, connected := startConnectProxy(t)
+			proxyURL, err := url.Parse(proxyServer.URL)
+			require.NoError(t, err)
+
+			var serverConnected atomic.Bool
+			srv := internal.StartMockServer(t)
+			t.Cleanup(srv.Close)
+			srv.SetOnMessage(func(*protobufs.AgentToServer) *protobufs.ServerToAgent {
+				serverConnected.Store(true)
+				return nil
+			})
+
+			client := NewWebSocket(nil)
+			var proxiedURL atomic.Pointer[url.URL]
+			client.proxyFromEnvironment = func(req *http.Request) (*url.URL, error) {
+				proxiedURL.Store(req.URL)
+				if !useProxy {
+					return nil, nil // e.g. excluded by NO_PROXY
+				}
+				return proxyURL, nil
+			}
+			startClient(t, types.StartSettings{OpAMPServerURL: "ws://" + srv.Endpoint}, client)
+
+			assert.Eventually(t, serverConnected.Load, 3*time.Second, 10*time.Millisecond, "WS client did not connect to server")
+			assert.Equal(t, useProxy, connected.Load(), "CONNECT tunnel used")
+			// The proxy is selected for the URL of the opening handshake.
+			require.NotNil(t, proxiedURL.Load())
+			assert.Equal(t, "http", proxiedURL.Load().Scheme)
+			assert.Equal(t, srv.Endpoint, proxiedURL.Load().Host)
+			require.NoError(t, client.Stop(context.Background()))
+		})
+	}
 }

@@ -50,6 +50,10 @@ type wsClient struct {
 	conn        *websocket.Conn
 	connMutex   sync.RWMutex
 
+	// proxyFromEnvironment selects the proxy when ProxyURL is not set.
+	// This field is currently only modified during testing.
+	proxyFromEnvironment func(*http.Request) (*url.URL, error)
+
 	// The sender is responsible for sending portion of the OpAMP protocol.
 	sender *internal.WSSender
 
@@ -83,9 +87,10 @@ func NewWebSocket(logger types.Logger) *wsClient {
 
 	sender := internal.NewSender(logger)
 	w := &wsClient{
-		common:              internal.NewClientCommon(logger, sender),
-		sender:              sender,
-		connShutdownTimeout: defaultShutdownTimeout,
+		common:               internal.NewClientCommon(logger, sender),
+		sender:               sender,
+		connShutdownTimeout:  defaultShutdownTimeout,
+		proxyFromEnvironment: http.ProxyFromEnvironment,
 	}
 	return w
 }
@@ -124,6 +129,9 @@ func (c *wsClient) Start(ctx context.Context, settings types.StartSettings) erro
 	// DialContext that useProxy installs.
 	if settings.DialContext != nil {
 		c.transport.DialContext = settings.DialContext
+	}
+	if settings.ProxyURL == "" {
+		c.useEnvironmentProxy()
 	}
 	c.transport.DialContext = dialWithTimeout(c.transport.DialContext, defaultHandshakeTimeout)
 
@@ -312,6 +320,7 @@ func (c *wsClient) tryConnectOnce(ctx context.Context) (retryAfter sharedinterna
 	dialOptions.HTTPHeader = c.getHeader()
 	dialCtx, cancelDial := context.WithTimeout(ctx, defaultHandshakeTimeout)
 	defer cancelDial()
+	dialCtx = context.WithValue(dialCtx, dialTargetKey{}, handshakeURL(c.url))
 	conn, resp, err := websocket.Dial(dialCtx, c.url.String(), &dialOptions)
 	if err != nil {
 		if !c.common.IsStopping() {
@@ -624,6 +633,87 @@ func dialWithTimeout(dial func(ctx context.Context, network, addr string) (net.C
 		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		return dial(ctx, network, addr)
+	}
+}
+
+// dialTargetKey is the context key under which tryConnectOnce passes the URL
+// of the opening handshake, as returned by handshakeURL, to the transport's
+// DialContext.
+type dialTargetKey struct{}
+
+// handshakeURL returns u with a ws or wss scheme replaced by http or https,
+// the URL that the opening handshake is sent to.
+func handshakeURL(u *url.URL) *url.URL {
+	h := *u
+	switch strings.ToLower(h.Scheme) {
+	case "ws":
+		h.Scheme = "http"
+	case "wss":
+		h.Scheme = "https"
+	}
+	return &h
+}
+
+// isConnectProxy reports whether connections are tunneled through the proxy
+// with a CONNECT request.
+func isConnectProxy(proxyURL *url.URL) bool {
+	return strings.EqualFold(proxyURL.Scheme, "http") || strings.EqualFold(proxyURL.Scheme, "https")
+}
+
+// dialContextFunc adapts a dial function to the dialer interfaces of
+// github.com/elastic/proxy-connect-dialer-go.
+type dialContextFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+func (f dialContextFunc) Dial(network, addr string) (net.Conn, error) {
+	return f(context.Background(), network, addr)
+}
+
+func (f dialContextFunc) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return f(ctx, network, addr)
+}
+
+// useEnvironmentProxy makes the transport use the proxy that
+// c.proxyFromEnvironment selects for each connection attempt, as
+// gorilla/websocket did. As with an explicit ProxyURL, HTTP and HTTPS proxies
+// are always used through a CONNECT tunnel: for ws:// URLs the HTTP transport
+// would otherwise send the opening handshake to the proxy as a regular
+// request, which proxies that only allow CONNECT reject. Other proxies, such
+// as SOCKS5, are left to the transport.
+//
+// This method is not thread safe and must be called before c.transport is used.
+func (c *wsClient) useEnvironmentProxy() {
+	proxyFunc := c.proxyFromEnvironment
+	c.transport.Proxy = func(req *http.Request) (*url.URL, error) {
+		proxyURL, err := proxyFunc(req)
+		if err != nil || proxyURL == nil || isConnectProxy(proxyURL) {
+			// A CONNECT proxy is used by DialContext instead.
+			return nil, err
+		}
+		return proxyURL, nil
+	}
+
+	var forward dialContextFunc = c.transport.DialContext
+	if forward == nil {
+		forward = (&net.Dialer{}).DialContext
+	}
+	c.transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		target, _ := ctx.Value(dialTargetKey{}).(*url.URL)
+		if target == nil {
+			return forward(ctx, network, addr)
+		}
+		proxyURL, err := proxyFunc(&http.Request{URL: target})
+		if err != nil {
+			return nil, err
+		}
+		if proxyURL == nil || !isConnectProxy(proxyURL) {
+			return forward(ctx, network, addr)
+		}
+		c.common.Logger.Debugf(ctx, "Connecting to %s through proxy %s", addr, proxyURL.Redacted())
+		proxyDialer, err := dialer.NewProxyConnectDialer(proxyURL, forward)
+		if err != nil {
+			return nil, err
+		}
+		return proxyDialer.DialContext(ctx, network, addr)
 	}
 }
 
