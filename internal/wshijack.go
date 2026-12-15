@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"net"
 	"net/http"
+	"time"
 )
 
 // HijackRecorder wraps an http.ResponseWriter and records the network
@@ -47,6 +48,8 @@ func (h *HijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	if err != nil {
 		return conn, brw, err
 	}
+	// Any deadline left by the HTTP server applies only to the handshake.
+	_ = conn.SetDeadline(time.Time{})
 	h.conn = conn
 	// Accept preserves any buffered bytes and then reads the transport
 	// through the connection returned here.
