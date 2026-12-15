@@ -138,7 +138,7 @@ func (c *wsClient) Start(ctx context.Context, settings types.StartSettings) erro
 
 	c.dialOptions = websocket.DialOptions{
 		HTTPClient: &http.Client{
-			Transport: c.transport,
+			Transport: sharedinternal.WSUpgradeTransport{RoundTripper: c.transport},
 			// Redirects are not followed by the HTTP client: tryConnectOnce
 			// handles them, so that CheckRedirect is consulted and the new
 			// location is used for subsequent connection attempts.
@@ -522,6 +522,7 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 		c.common.Logger,
 		c.common.Callbacks,
 		c.conn,
+		c.maxMessageSize,
 		c.sender,
 		&c.common.ClientSyncedState,
 		c.common.PackagesStateProvider,

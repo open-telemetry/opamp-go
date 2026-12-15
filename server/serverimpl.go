@@ -284,7 +284,7 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 	sentCustomCapabilities := false
 
 	// reader reads the messages from this connection.
-	var reader internal.WSMessageReader
+	reader := internal.NewWSMessageReader(s.settings.MaxMessageSize)
 
 	// Loop until fail to read from the WebSocket connection.
 	for {

@@ -45,7 +45,7 @@ func runAttestedReceiver(t *testing.T, v signing.Verifier, serve func(conn *webs
 	require.NoError(t, state.SetCapabilities(&caps))
 	sender := NewSender(&sharedinternal.NopLogger{})
 	require.NoError(t, sender.SetInstanceUid(types.InstanceUid(testUID())))
-	r := NewWSReceiver(&sharedinternal.NopLogger{}, callbacks, conn, sender, state, nil,
+	r := NewWSReceiver(&sharedinternal.NopLogger{}, callbacks, conn, 0, sender, state, nil,
 		new(sync.Mutex), time.Second, v, "ws://"+testHost+"/v1/opamp", nil)
 
 	r.ReceiverLoop(context.Background())
@@ -99,7 +99,7 @@ func TestWSReceiverAbnormalCloseIsConnectionError(t *testing.T) {
 
 func TestNewWSReceiverUnparsableURLFailsClosed(t *testing.T) {
 	pki := newTestPKI(t)
-	r := NewWSReceiver(&sharedinternal.NopLogger{}, types.Callbacks{}, nil, nil, &ClientSyncedState{}, nil,
+	r := NewWSReceiver(&sharedinternal.NopLogger{}, types.Callbacks{}, nil, 0, nil, &ClientSyncedState{}, nil,
 		new(sync.Mutex), time.Second, pki.verifier(t), "://bad url", nil)
 	require.NotNil(t, r.attestation)
 	assert.Empty(t, r.attestation.serverName)

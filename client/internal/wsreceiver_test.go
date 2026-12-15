@@ -93,7 +93,7 @@ func TestServerToAgentCommand(t *testing.T) {
 			sender := WSSender{}
 			capabilities := protobufs.AgentCapabilities_AgentCapabilities_AcceptsRestartCommand
 			clientSyncedState.SetCapabilities(&capabilities)
-			receiver := NewWSReceiver(TestLogger{t}, callbacks, nil, &sender, &clientSyncedState, nil, new(sync.Mutex), time.Second, nil, "", nil)
+			receiver := NewWSReceiver(TestLogger{t}, callbacks, nil, 0, &sender, &clientSyncedState, nil, new(sync.Mutex), time.Second, nil, "", nil)
 			receiver.processor.ProcessReceivedMessage(context.Background(), &protobufs.ServerToAgent{
 				Command: test.command,
 			})
@@ -148,7 +148,7 @@ func TestServerToAgentCommandExclusive(t *testing.T) {
 		}
 		clientSyncedState := ClientSyncedState{}
 		clientSyncedState.SetCapabilities(&test.capabilities)
-		receiver := NewWSReceiver(TestLogger{t}, callbacks, nil, nil, &clientSyncedState, nil, new(sync.Mutex), time.Second, nil, "", nil)
+		receiver := NewWSReceiver(TestLogger{t}, callbacks, nil, 0, nil, &clientSyncedState, nil, new(sync.Mutex), time.Second, nil, "", nil)
 		receiver.processor.ProcessReceivedMessage(context.Background(), &protobufs.ServerToAgent{
 			Command: &protobufs.ServerToAgentCommand{
 				Type: protobufs.CommandType_CommandType_Restart,
@@ -206,7 +206,7 @@ func TestReceiverLoopStop(t *testing.T) {
 	sender := WSSender{}
 	capabilities := protobufs.AgentCapabilities_AgentCapabilities_AcceptsRestartCommand
 	clientSyncedState.SetCapabilities(&capabilities)
-	receiver := NewWSReceiver(TestLogger{t}, callbacks, conn, &sender, &clientSyncedState, nil, new(sync.Mutex), time.Second, nil, "", nil)
+	receiver := NewWSReceiver(TestLogger{t}, callbacks, conn, 0, &sender, &clientSyncedState, nil, new(sync.Mutex), time.Second, nil, "", nil)
 	ctx, cancel := context.WithCancel(context.Background())
 
 	go func() {
@@ -249,7 +249,7 @@ func TestWSPackageUpdatesInParallel(t *testing.T) {
 	capabilities := protobufs.AgentCapabilities_AgentCapabilities_AcceptsPackages
 	sender := NewSender(&internal.NopLogger{})
 	clientSyncedState.SetCapabilities(&capabilities)
-	receiver := NewWSReceiver(&internal.NopLogger{}, callbacks, nil, sender, clientSyncedState, localPackageState, &mux, time.Second, nil, "", nil)
+	receiver := NewWSReceiver(&internal.NopLogger{}, callbacks, nil, 0, sender, clientSyncedState, localPackageState, &mux, time.Second, nil, "", nil)
 
 	receiver.processor.ProcessReceivedMessage(ctx,
 		&protobufs.ServerToAgent{
@@ -357,7 +357,7 @@ func TestReceiveMessage(t *testing.T) {
 			state := &ClientSyncedState{}
 			capabilities := protobufs.AgentCapabilities_AgentCapabilities_ReportsStatus
 			state.SetCapabilities(&capabilities)
-			rec := NewWSReceiver(&internal.NopLogger{}, callbacks, conn, NewSender(&internal.NopLogger{}), state, nil, new(sync.Mutex), time.Second, nil, "", nil)
+			rec := NewWSReceiver(&internal.NopLogger{}, callbacks, conn, 0, NewSender(&internal.NopLogger{}), state, nil, new(sync.Mutex), time.Second, nil, "", nil)
 
 			err = rec.receiveMessage(t.Context(), &protobufs.ServerToAgent{})
 			if tc.hasError {

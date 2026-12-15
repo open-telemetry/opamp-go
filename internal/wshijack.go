@@ -44,10 +44,13 @@ func NewHijackRecorder(w http.ResponseWriter) *HijackRecorder {
 // http.ResponseWriter (following its Unwrap chain) and recording the result.
 func (h *HijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	conn, brw, err := http.NewResponseController(h.ResponseWriter).Hijack()
-	if err == nil {
-		h.conn = conn
+	if err != nil {
+		return conn, brw, err
 	}
-	return conn, brw, err
+	h.conn = conn
+	// Accept preserves any buffered bytes and then reads the transport
+	// through the connection returned here.
+	return wsUpgradeConn{conn}, brw, nil
 }
 
 // WriteHeaderNow writes the status code passed to WriteHeader if the wrapped

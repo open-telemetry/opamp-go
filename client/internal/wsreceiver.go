@@ -48,6 +48,7 @@ func NewWSReceiver(
 	logger types.Logger,
 	callbacks types.Callbacks,
 	conn *websocket.Conn,
+	maxMessageSize int64,
 	sender *WSSender,
 	clientSyncedState *ClientSyncedState,
 	packagesStateProvider types.PackagesStateProvider,
@@ -64,6 +65,7 @@ func NewWSReceiver(
 		callbacks: callbacks,
 		processor: newReceivedProcessor(logger, callbacks, sender, clientSyncedState, packagesStateProvider, packageSyncMutex, reporterInterval),
 		stopped:   make(chan struct{}),
+		reader:    internal.NewWSMessageReader(maxMessageSize),
 	}
 	if payloadVerifier != nil || tofuEnroller != nil {
 		var serverName string

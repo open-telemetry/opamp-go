@@ -81,7 +81,14 @@ const maxRetainedWSReadBuf = 64 << 10
 // The zero value is ready to use. A WSMessageReader must not be used
 // concurrently.
 type WSMessageReader struct {
-	buf bytes.Buffer
+	buf            bytes.Buffer
+	maxMessageSize int64
+}
+
+// NewWSMessageReader sets the size check applied at the end of a read.
+// The connection's own read limit still bounds allocations during the read.
+func NewWSMessageReader(maxMessageSize int64) WSMessageReader {
+	return WSMessageReader{maxMessageSize: maxMessageSize}
 }
 
 // ReadMessage reads the next message from conn and returns its type and
@@ -99,7 +106,7 @@ func (r *WSMessageReader) ReadMessage(ctx context.Context, conn *websocket.Conn)
 
 	mt, rd, err := conn.Reader(ctx)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, normalizeWSReadError(err)
 	}
 
 	buf := &r.buf
@@ -111,13 +118,21 @@ func (r *WSMessageReader) ReadMessage(ctx context.Context, conn *websocket.Conn)
 		p := buf.AvailableBuffer()[:buf.Available()]
 		n, err := rd.Read(p)
 		if err != nil && err != io.EOF {
-			return mt, buf.Bytes(), err
+			return mt, buf.Bytes(), normalizeWSReadError(err)
 		}
 		buf.Write(p[:n]) // Appends p in place.
 		if err == io.EOF {
-			return mt, buf.Bytes(), nil
+			// Coder allows a lookahead byte and can return it with EOF.
+			return mt, buf.Bytes(), CheckSizeLimit(int64(buf.Len()), ResolveMaxMessageSize(r.maxMessageSize), "websocket message")
 		}
 	}
+}
+
+func normalizeWSReadError(err error) error {
+	if errors.Is(err, errWSTransportEOF) {
+		return fmt.Errorf("%v: %w", err, io.ErrUnexpectedEOF)
+	}
+	return err
 }
 
 // WSReadLimit converts an OpAMP max message size (negative means unlimited)
