@@ -588,13 +588,25 @@ func (c *wsClient) runUntilStopped(ctx context.Context) {
 }
 
 // newWSTransport returns the HTTP transport used for the WebSocket opening
-// handshake.
+// handshake. It does not derive from http.DefaultTransport: an application may
+// have replaced that with a RoundTripper of another type, or set dial hooks on
+// it that would bypass the client's proxy and TLS settings. Other than for
+// HTTP/2, which WebSocket handshakes cannot use, the settings match those of
+// http.DefaultTransport.
 func newWSTransport() *http.Transport {
-	t := http.DefaultTransport.(*http.Transport).Clone()
-	// WebSocket handshakes need HTTP/1.1.
-	t.ForceAttemptHTTP2 = false
-	t.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
-	return t
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		// A non-nil, empty map disables HTTP/2.
+		TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
+	}
 }
 
 // useProxy sets the websocket transport to use the passed proxy URL.

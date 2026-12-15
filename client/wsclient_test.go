@@ -1403,3 +1403,29 @@ func TestWSClientUnavailable(t *testing.T) {
 func isBadHandshakeError(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "expected handshake response status code 101")
 }
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestWSTransportIgnoresDefaultTransport(t *testing.T) {
+	orig := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = orig })
+
+	t.Run("not an *http.Transport", func(t *testing.T) {
+		// Instrumentation libraries commonly wrap the default transport.
+		http.DefaultTransport = roundTripperFunc(orig.RoundTrip)
+		require.NotPanics(t, func() { newWSTransport() })
+	})
+
+	t.Run("custom dial hooks", func(t *testing.T) {
+		dialTLS := func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("must not be used")
+		}
+		http.DefaultTransport = &http.Transport{DialTLSContext: dialTLS}
+		tr := newWSTransport()
+		assert.Nil(t, tr.DialTLSContext)
+		assert.Nil(t, tr.DialTLS) //nolint:staticcheck // DialTLS is deprecated but still honored.
+		assert.NotNil(t, tr.DialContext)
+	})
+}
