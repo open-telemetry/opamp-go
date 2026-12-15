@@ -180,9 +180,11 @@ out:
 // message, which the receiver reads; the caller bounds that wait by cancelling
 // the receiver, which closes the connection.
 func (s *WSSender) startClosingHandshake(ctx context.Context) {
-	conn := s.conn
+	// Capture the fields: after connShutdownTimeout, the next connection may
+	// Start the sender again before this goroutine runs.
+	conn, closed := s.conn, s.closed
 	go func() {
-		defer close(s.closed)
+		defer close(closed)
 		err := conn.Close(websocket.StatusNormalClosure, "Normal closure")
 		if err != nil && !errors.Is(err, net.ErrClosed) {
 			s.logger.Debugf(context.WithoutCancel(ctx), "WebSocket closing handshake did not complete: %v", err)
