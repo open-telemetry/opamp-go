@@ -47,7 +47,7 @@ func TestWSSenderWriteWSMessageFailure_BrokenPipe(t *testing.T) {
 	t.Cleanup(cancel)
 
 	// invoke Start to trigger the run goroutine
-	err := sender.Start(ctx, conn)
+	err := sender.Start(ctx, conn, conn.CloseNow)
 	require.NoError(t, err)
 
 	// wait for server to close underlying conn, then schedule send
@@ -87,7 +87,7 @@ func TestWSSenderWriteWSMessageFailure_ConnectionTimeout(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	err := sender.Start(ctx, conn)
+	err := sender.Start(ctx, conn, conn.CloseNow)
 	require.NoError(t, err)
 
 	// setting a already passed deadline
@@ -134,7 +134,7 @@ func TestWSSenderWriteWSMessageFailure_ConnAborted(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	err := sender.Start(ctx, conn)
+	err := sender.Start(ctx, conn, conn.CloseNow)
 	require.NoError(t, err)
 
 	// Enable error injection

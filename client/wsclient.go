@@ -51,6 +51,7 @@ type wsClient struct {
 	dialOptions   websocket.DialOptions
 	conn          *websocket.Conn
 	connTransport net.Conn
+	sendClose     func() error
 	connMutex     sync.RWMutex
 
 	// proxyFromEnvironment selects the proxy when ProxyURL is not set.
@@ -140,13 +141,10 @@ func (c *wsClient) Start(ctx context.Context, settings types.StartSettings) erro
 
 	c.dialOptions = websocket.DialOptions{
 		HTTPClient: &http.Client{
-			Transport: sharedinternal.WSUpgradeTransport{RoundTripper: c.transport},
-			// Redirects are not followed by the HTTP client: tryConnectOnce
-			// handles them, so that CheckRedirect is consulted and the new
-			// location is used for subsequent connection attempts.
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+			Transport: c.transport,
+			// Handle redirects in tryConnectOnce so CheckRedirect is consulted
+			// and the new location is used for subsequent connection attempts.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
 	if settings.EnableCompression {
@@ -328,6 +326,25 @@ func (c *wsClient) tryConnectOnce(ctx context.Context) (retryAfter sharedinterna
 	// The HTTP client ignores a Host entry in the header map. Honor it, as
 	// gorilla/websocket did, e.g. for virtual hosting behind an IP address.
 	dialOptions.Host = dialOptions.HTTPHeader.Get("Host")
+
+	// Capture the close writer for this upgrade without changing the shared
+	// HTTP client or discarding its transport and redirect policy.
+	baseClient := dialOptions.HTTPClient
+	if baseClient == nil {
+		baseClient = http.DefaultClient
+	}
+	httpClient := *baseClient
+	transport := httpClient.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	var sendClose func() error
+	httpClient.Transport = sharedinternal.WSUpgradeTransport{
+		RoundTripper: transport,
+		OnUpgrade:    func(closeFrame func() error) { sendClose = closeFrame },
+	}
+	dialOptions.HTTPClient = &httpClient
+
 	dialCtx, cancelDial := context.WithTimeout(ctx, defaultHandshakeTimeout)
 	defer cancelDial()
 	dialCtx = context.WithValue(dialCtx, dialTargetKey{}, handshakeURL(c.url))
@@ -377,6 +394,7 @@ func (c *wsClient) tryConnectOnce(ctx context.Context) (retryAfter sharedinterna
 	conn.SetReadLimit(sharedinternal.WSReadLimit(c.maxMessageSize))
 	c.connMutex.Lock()
 	c.conn = conn
+	c.sendClose = sendClose
 	socketMu.Lock()
 	c.connTransport = socket
 	socketMu.Unlock()
@@ -526,8 +544,8 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 	defer stopSender()
 
 	// Use a single grace period for pending writes and the closing handshake.
-	// Close the underlying socket at its deadline: CloseNow waits if Close
-	// is already in progress, and that Close may be blocked discarding a frame.
+	// Close the underlying socket at its deadline to interrupt blocked reads
+	// and writes, including a peer that stops sending partway through a frame.
 	socket := c.connTransport
 	shutdownDone := make(chan struct{})
 	shutdownTimedOut := make(chan struct{})
@@ -550,21 +568,12 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 
 	// Connected successfully. Start the sender. This will also send the first
 	// message.
-	if err := c.sender.Start(senderCtx, c.conn); err != nil {
+	if err := c.sender.Start(senderCtx, c.conn, c.sendClose); err != nil {
 		c.common.Logger.Errorf(senderCtx, "Failed to send message after connection: %v", err)
 		// We could not send the report, the only thing we can do is start over.
 		res.connectionFailed = c.common.PayloadTrustEnabled()
 		return
 	}
-	// Once the sender has stopped, let the closing handshake it started send
-	// the close message before the deferred CloseNow closes the connection.
-	defer func() {
-		select {
-		case <-c.sender.IsClosed():
-		case <-shutdownTimedOut:
-		}
-	}()
-
 	// First status report sent. Now loop to receive and process messages.
 	payloadVerifier, tofuEnroller := c.common.PayloadTrust()
 	r := internal.NewWSReceiver(

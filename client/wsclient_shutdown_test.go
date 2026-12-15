@@ -6,16 +6,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/cenkalti/backoff/v4"
 	"github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
 
 	"github.com/open-telemetry/opamp-go/client/types"
 	sharedinternal "github.com/open-telemetry/opamp-go/internal"
+	"github.com/open-telemetry/opamp-go/protobufs"
 )
 
 func TestWSClientTimesOutWhileClosingStalledFrame(t *testing.T) {
@@ -28,47 +27,14 @@ func TestWSClientTimesOutWhileClosingStalledFrame(t *testing.T) {
 }
 
 func testWSClientTimesOutWhileClosingStalledFrame(t *testing.T, useTLS bool) {
-	firstPeerDone := make(chan error, 1)
-	var connections atomic.Int32
+	firstReport := make(chan struct{}, 1)
+	peerDone := make(chan error, 1)
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		recorder := sharedinternal.NewHijackRecorder(w)
-		peer, err := websocket.Accept(recorder, r, nil)
-		if err != nil {
-			return
+		err := serveStalledShutdownPeer(w, r, firstReport)
+		select {
+		case peerDone <- err:
+		default:
 		}
-		defer peer.CloseNow()
-		if connections.Add(1) != 1 {
-			for {
-				if _, _, err := peer.Read(r.Context()); err != nil {
-					return
-				}
-			}
-		}
-
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		defer cancel()
-		if _, _, err := peer.Read(ctx); err != nil {
-			firstPeerDone <- err
-			return
-		}
-		// Text stops OpAMP's receiver while the WebSocket is still live.
-		if err := peer.Write(ctx, websocket.MessageText, []byte("not an OpAMP message")); err != nil {
-			firstPeerDone <- err
-			return
-		}
-		conn := recorder.Conn()
-		if err := conn.SetDeadline(time.Now().Add(4 * time.Second)); err != nil {
-			firstPeerDone <- err
-			return
-		}
-		// Start a final binary frame that declares two bytes and send only one.
-		// Close must not wait for the missing byte.
-		if _, err := conn.Write([]byte{0x82, 2, 'x'}); err != nil {
-			firstPeerDone <- err
-			return
-		}
-		_, err = io.Copy(io.Discard, conn)
-		firstPeerDone <- err
 	}))
 	if useTLS {
 		server.StartTLS()
@@ -77,45 +43,83 @@ func testWSClientTimesOutWhileClosingStalledFrame(t *testing.T, useTLS bool) {
 	}
 	defer server.Close()
 
-	connected := make(chan struct{}, 2)
 	client := NewWebSocket(nil)
 	client.connShutdownTimeout = 100 * time.Millisecond
-	settings := types.StartSettings{
-		OpAMPServerURL: server.URL,
-		BackoffPolicy: func() types.BackoffPolicy {
-			return backoff.NewConstantBackOff(0)
-		},
-		Callbacks: types.Callbacks{
-			OnConnect: func(context.Context) {
-				select {
-				case connected <- struct{}{}:
-				default:
-				}
-			},
-		},
-	}
+	settings := types.StartSettings{OpAMPServerURL: server.URL}
 	if useTLS {
 		settings.TLSConfig = server.Client().Transport.(*http.Transport).TLSClientConfig
 	}
 	startClient(t, settings, client)
+	stopped := false
 	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = client.Stop(ctx)
-	}()
-
-	deadline := time.After(2 * time.Second)
-	for range 2 {
-		select {
-		case <-connected:
-		case <-deadline:
-			t.Fatal("client did not reconnect within its shutdown deadline")
+		if !stopped {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = client.Stop(ctx)
 		}
+	}()
+	select {
+	case <-firstReport:
+	case err := <-peerDone:
+		t.Fatalf("peer exited before receiving the status report: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("peer did not receive the status report")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	err := client.Stop(ctx)
+	stopped = err == nil
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, time.Since(start), client.connShutdownTimeout, "client stopped before giving the peer time to reply")
+	select {
+	case err := <-peerDone:
+		require.True(t, err == nil || errors.Is(err, io.EOF), "peer did not observe a closed socket: %v", err)
+	case <-ctx.Done():
+		t.Fatal("Stop left the WebSocket transport open")
+	}
+}
+
+func serveStalledShutdownPeer(w http.ResponseWriter, r *http.Request, firstReport chan<- struct{}) error {
+	recorder := sharedinternal.NewHijackRecorder(w)
+	peer, err := websocket.Accept(recorder, r, nil)
+	if err != nil {
+		return err
+	}
+	defer peer.CloseNow()
+
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	if _, _, err := peer.Read(ctx); err != nil {
+		return err
 	}
 	select {
-	case err := <-firstPeerDone:
-		require.True(t, err == nil || errors.Is(err, io.EOF), "peer did not observe a closed socket: %v", err)
-	case <-deadline:
-		t.Fatal("reconnect left the old socket open")
+	case firstReport <- struct{}{}:
+	default:
 	}
+	for {
+		_, data, err := peer.Read(ctx)
+		if err != nil {
+			return err
+		}
+		var msg protobufs.AgentToServer
+		if err := sharedinternal.DecodeWSMessage(data, &msg); err != nil {
+			return err
+		}
+		if msg.AgentDisconnect != nil {
+			break
+		}
+	}
+
+	conn := recorder.Conn()
+	if err := conn.SetDeadline(time.Now().Add(4 * time.Second)); err != nil {
+		return err
+	}
+	// Withhold the second byte of this final binary frame and the Close reply.
+	if _, err := conn.Write([]byte{0x82, 2, 'x'}); err != nil {
+		return err
+	}
+	_, err = io.Copy(io.Discard, conn)
+	return err
 }
