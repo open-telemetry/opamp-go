@@ -74,7 +74,9 @@ func TestWSClientOffersConfiguredSubprotocols(t *testing.T) {
 			}))
 			defer srv.Close()
 
+			// Use a noncanonical map key to cover headers constructed directly.
 			offer := http.Header{"Sec-WebSocket-Protocol": {"first, second", "third"}}
+			originalOffer := offer.Clone()
 			connected := make(chan struct{}, 1)
 			settings := types.StartSettings{
 				OpAMPServerURL: "ws" + strings.TrimPrefix(srv.URL, "http"),
@@ -104,7 +106,7 @@ func TestWSClientOffersConfiguredSubprotocols(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("client did not negotiate the offered subprotocol")
 			}
-			require.Equal(t, []string{"first, second", "third"}, offer["Sec-WebSocket-Protocol"])
+			require.Equal(t, originalOffer, offer)
 		})
 	}
 }
