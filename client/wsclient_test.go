@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -157,8 +157,7 @@ func TestWSClientStartWithHeartbeatInterval(t *testing.T) {
 func TestWSClientResponseMessageSizeLimit(t *testing.T) {
 	serverConnCh := make(chan *websocket.Conn, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		upgrader := websocket.Upgrader{}
-		conn, err := upgrader.Upgrade(w, r, nil)
+		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			t.Errorf("upgrade failed: %v", err)
 			return
@@ -172,7 +171,7 @@ func TestWSClientResponseMessageSizeLimit(t *testing.T) {
 	u.Scheme = "ws"
 
 	client := NewWebSocket(nil)
-	client.dialer = *websocket.DefaultDialer
+	client.dialOptions = websocket.DialOptions{}
 	client.url = u
 	client.getHeader = func() http.Header { return nil }
 	client.maxMessageSize = 1
@@ -180,15 +179,16 @@ func TestWSClientResponseMessageSizeLimit(t *testing.T) {
 
 	_, err = client.tryConnectOnce(context.Background())
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = client.conn.Close() })
+	t.Cleanup(func() { _ = client.conn.CloseNow() })
 
 	serverConn := <-serverConnCh
-	t.Cleanup(func() { _ = serverConn.Close() })
+	t.Cleanup(func() { _ = serverConn.CloseNow() })
 
-	require.NoError(t, serverConn.WriteMessage(websocket.BinaryMessage, []byte("xx")))
-	_ = client.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	_, _, err = client.conn.ReadMessage()
-	assert.ErrorContains(t, err, "read limit")
+	require.NoError(t, serverConn.Write(context.Background(), websocket.MessageBinary, []byte("xx")))
+	readCtx, cancelRead := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelRead()
+	_, _, err = client.conn.Read(readCtx)
+	assert.ErrorIs(t, err, websocket.ErrMessageTooBig)
 }
 
 func TestDisconnectWSByServer(t *testing.T) {
@@ -223,7 +223,7 @@ func TestDisconnectWSByServer(t *testing.T) {
 
 	// Close the Server and forcefully disconnect.
 	srv.Close()
-	_ = conn.Load().(*websocket.Conn).Close()
+	_ = conn.Load().(*websocket.Conn).CloseNow()
 
 	// The client must retry and must fail now.
 	eventually(t, func() bool { return connectErr.Load() != nil })
@@ -466,7 +466,7 @@ func TestRedirectWS(t *testing.T) {
 						atomic.StoreInt64(&connected, 1)
 					},
 					OnConnectFailed: func(ctx context.Context, err error) {
-						if err != websocket.ErrBadHandshake {
+						if !isBadHandshakeError(err) {
 							connectErr.Store(err)
 						}
 					},
@@ -531,7 +531,7 @@ func TestRedirectWSFollowChain(t *testing.T) {
 				atomic.StoreInt64(&connected, 1)
 			},
 			OnConnectFailed: func(ctx context.Context, err error) {
-				if err != websocket.ErrBadHandshake {
+				if !isBadHandshakeError(err) {
 					connectErr.Store(err)
 				}
 			},
@@ -567,17 +567,20 @@ func TestHandlesStopBeforeStart(t *testing.T) {
 
 func TestPerformsClosingHandshake(t *testing.T) {
 	srv := internal.StartMockServer(t)
-	var wsConn *websocket.Conn
 	connected := make(chan struct{})
-	closed := make(chan struct{})
-	acked := make(chan struct{})
+	closeErr := make(chan error, 1)
 
-	srv.SetOnWSConnect(func(conn *websocket.Conn) {
-		wsConn = conn
+	srv.SetOnWSConnect(func(*websocket.Conn) {
 		connected <- struct{}{}
+	})
+	srv.SetOnWSClosed(func(err error) {
+		closeErr <- err
 	})
 
 	client := NewWebSocket(nil)
+	// Stop only returns quickly if the client receives the close message the
+	// Server sends back; otherwise it waits for this timeout.
+	client.connShutdownTimeout = 10 * time.Second
 	startClient(t, types.StartSettings{
 		OpAMPServerURL: srv.GetHTTPTestServer().URL,
 	}, client)
@@ -595,47 +598,37 @@ func TestPerformsClosingHandshake(t *testing.T) {
 		return conn != nil
 	})
 
-	{
-		defhandler := client.conn.CloseHandler()
-		client.conn.SetCloseHandler(func(code int, msg string) error {
-			close(acked)
-			return defhandler(code, msg)
-		})
-	}
-
-	defHandler := wsConn.CloseHandler()
-
-	wsConn.SetCloseHandler(func(code int, _ string) error {
-		require.Equal(t, websocket.CloseNormalClosure, code, "Client sent non-normal closing code")
-
-		err := defHandler(code, "")
-		closed <- struct{}{}
-		return err
-	})
-
-	client.Stop(context.Background())
+	start := time.Now()
+	require.NoError(t, client.Stop(context.Background()))
 
 	select {
-	case <-closed:
-		select {
-		case <-acked:
-		case <-time.After(2 * time.Second):
-			require.Fail(t, "Close connection without waiting for a close message from server")
-		}
+	case err := <-closeErr:
+		require.Equal(t, websocket.StatusNormalClosure, websocket.CloseStatus(err), "Client sent non-normal closing code")
 	case <-time.After(2 * time.Second):
 		require.Fail(t, "Connection never closed")
 	}
+	assert.Less(t, time.Since(start), 2*time.Second, "Close connection without waiting for a close message from server")
 }
 
 func TestHandlesSlowCloseMessageFromServer(t *testing.T) {
 	srv := internal.StartMockServer(t)
-	var wsConn *websocket.Conn
 	connected := make(chan struct{})
-	closed := make(chan struct{})
+	closeErr := make(chan error, 1)
 
-	srv.SetOnWSConnect(func(conn *websocket.Conn) {
-		wsConn = conn
+	srv.SetOnWSConnect(func(*websocket.Conn) {
 		connected <- struct{}{}
+	})
+	srv.SetOnMessage(func(msg *protobufs.AgentToServer) *protobufs.ServerToAgent {
+		if msg.AgentDisconnect != nil {
+			// The client's close message follows this message: delay reading
+			// it, and so sending the close message back, beyond the client's
+			// shutdown timeout.
+			time.Sleep(200 * time.Millisecond)
+		}
+		return nil
+	})
+	srv.SetOnWSClosed(func(err error) {
+		closeErr <- err
 	})
 
 	client := NewWebSocket(nil)
@@ -657,21 +650,11 @@ func TestHandlesSlowCloseMessageFromServer(t *testing.T) {
 		return conn != nil
 	}, 2*time.Second, 250*time.Millisecond)
 
-	defHandler := wsConn.CloseHandler()
-
-	wsConn.SetCloseHandler(func(code int, _ string) error {
-		require.Equal(t, websocket.CloseNormalClosure, code, "Client sent non-normal closing code")
-
-		time.Sleep(200 * time.Millisecond)
-		err := defHandler(code, "")
-		closed <- struct{}{}
-		return err
-	})
-
 	client.Stop(context.Background())
 
 	select {
-	case <-closed:
+	case err := <-closeErr:
+		require.Equal(t, websocket.StatusNormalClosure, websocket.CloseStatus(err), "Client sent non-normal closing code")
 	case <-time.After(1 * time.Second):
 		require.Fail(t, "Connection never closed")
 	}
@@ -709,13 +692,21 @@ func TestWSClientStopSendAgentDisconnectMessage(t *testing.T) {
 
 func TestHandlesNoCloseMessageFromServer(t *testing.T) {
 	srv := internal.StartMockServer(t)
-	var wsConn *websocket.Conn
 	connected := make(chan struct{})
 	closed := make(chan struct{})
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
 
-	srv.SetOnWSConnect(func(conn *websocket.Conn) {
-		wsConn = conn
+	srv.SetOnWSConnect(func(*websocket.Conn) {
 		connected <- struct{}{}
+	})
+	srv.SetOnMessage(func(msg *protobufs.AgentToServer) *protobufs.ServerToAgent {
+		if msg.AgentDisconnect != nil {
+			// Never read the client's close message that follows, so never
+			// send a close message back.
+			<-release
+		}
+		return nil
 	})
 
 	client := NewWebSocket(nil)
@@ -736,11 +727,6 @@ func TestHandlesNoCloseMessageFromServer(t *testing.T) {
 		client.connMutex.RUnlock()
 		return conn != nil
 	}, 2*time.Second, 250*time.Millisecond)
-
-	wsConn.SetCloseHandler(func(code int, _ string) error {
-		// Don't send close message
-		return nil
-	})
 
 	go func() {
 		client.Stop(context.Background())
@@ -784,12 +770,7 @@ func TestHandlesConnectionError(t *testing.T) {
 
 	// Write an invalid message to the connection. The client
 	// will take this as an error and reconnect to the server.
-	writer, err := wsConn.NextWriter(websocket.BinaryMessage)
-	require.NoError(t, err)
-	n, err := writer.Write([]byte{99, 1, 2, 3, 4, 5})
-	require.NoError(t, err)
-	require.Equal(t, 6, n)
-	err = writer.Close()
+	err := wsConn.Write(context.Background(), websocket.MessageBinary, []byte{99, 1, 2, 3, 4, 5})
 	require.NoError(t, err)
 
 	select {
@@ -963,11 +944,7 @@ func TestReconnectDoesNotSendFirstMessage(t *testing.T) {
 
 		// Force disconnect by sending invalid data to the client.
 		wsConn := serverConn.Load()
-		writer, err := wsConn.NextWriter(websocket.BinaryMessage)
-		require.NoError(t, err)
-		_, err = writer.Write([]byte{99, 1, 2, 3, 4, 5})
-		require.NoError(t, err)
-		require.NoError(t, writer.Close())
+		require.NoError(t, wsConn.Write(context.Background(), websocket.MessageBinary, []byte{99, 1, 2, 3, 4, 5}))
 
 		// Wait for reconnect.
 		select {
@@ -987,7 +964,7 @@ func TestReconnectDoesNotSendFirstMessage(t *testing.T) {
 			require.Fail(t, "Timed out waiting for reconnect message")
 		}
 
-		err = client.Stop(context.Background())
+		err := client.Stop(context.Background())
 		assert.NoError(t, err)
 	})
 
@@ -1045,11 +1022,7 @@ func TestReconnectDoesNotSendFirstMessage(t *testing.T) {
 
 		// Force disconnect by sending invalid data to the client.
 		wsConn := serverConn.Load()
-		writer, err := wsConn.NextWriter(websocket.BinaryMessage)
-		require.NoError(t, err)
-		_, err = writer.Write([]byte{99, 1, 2, 3, 4, 5})
-		require.NoError(t, err)
-		require.NoError(t, writer.Close())
+		require.NoError(t, wsConn.Write(context.Background(), websocket.MessageBinary, []byte{99, 1, 2, 3, 4, 5}))
 
 		// Wait for reconnect without queuing any updates.
 		select {
@@ -1071,7 +1044,7 @@ func TestReconnectDoesNotSendFirstMessage(t *testing.T) {
 			require.Fail(t, "Timed out waiting for health message after reconnect")
 		}
 
-		err = client.Stop(context.Background())
+		err := client.Stop(context.Background())
 		assert.NoError(t, err)
 	})
 }
@@ -1123,7 +1096,7 @@ func TestWSClientUseProxy(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			client := &wsClient{
-				dialer: websocket.Dialer{},
+				transport: &http.Transport{},
 			}
 			err := client.useProxy(tc.url, nil, nil)
 			if tc.err != nil {
@@ -1239,7 +1212,7 @@ func TestWSClientBackoffPolicyDuringReconnect(t *testing.T) {
 	callsAfterConnect := policy.calls.Load()
 
 	// Drop the server-side connection to trigger a client reconnect.
-	serverConn.Load().(*websocket.Conn).Close()
+	serverConn.Load().(*websocket.Conn).CloseNow()
 
 	// The client must call the policy again during its reconnection attempt.
 	eventually(t, func() bool {
@@ -1289,7 +1262,7 @@ func TestWSClientBackoffPolicyFuncFreshPerConnect(t *testing.T) {
 	require.GreaterOrEqual(t, firstCount, 1, "func must be invoked for the initial connect")
 
 	// Drop the server-side connection to trigger a client reconnect.
-	serverConn.Load().(*websocket.Conn).Close()
+	serverConn.Load().(*websocket.Conn).CloseNow()
 
 	// The reconnect must invoke the func again, producing a new policy.
 	eventually(t, func() bool {
@@ -1371,13 +1344,11 @@ func TestWSClientUnavailable(t *testing.T) {
 					reconnectedAt.Store(&now)
 				}
 			})
-			srv.SetOnWSConnect(func(conn *websocket.Conn) {
-				handleClose := conn.CloseHandler()
-				conn.SetCloseHandler(func(code int, text string) error {
+			srv.SetOnWSClosed(func(err error) {
+				if websocket.CloseStatus(err) != -1 {
 					now := time.Now()
 					closedAt.CompareAndSwap(nil, &now)
-					return handleClose(code, text)
-				})
+				}
 			})
 			srv.SetOnMessage(func(msg *protobufs.AgentToServer) *protobufs.ServerToAgent {
 				if msg.GetAgentDisconnect() != nil {
@@ -1425,4 +1396,10 @@ func TestWSClientUnavailable(t *testing.T) {
 			assert.GreaterOrEqual(t, reconnected.Sub(*closed), tt.delay)
 		})
 	}
+}
+
+// isBadHandshakeError reports whether err is the error returned when the
+// Server does not upgrade the connection to a WebSocket.
+func isBadHandshakeError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "expected handshake response status code 101")
 }

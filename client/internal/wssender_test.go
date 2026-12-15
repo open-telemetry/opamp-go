@@ -4,13 +4,14 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
 	"runtime"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -26,33 +27,27 @@ func TestWSSenderWriteWSMessageFailure_BrokenPipe(t *testing.T) {
 	// after a short delay so the client's send will hit the closed connection
 	// and fail with connection reset.
 	connCloseCh := make(chan error)
-	srv.SetOnWSConnect(func(conn *websocket.Conn) {
+	srv.SetOnWSNetConn(func(_ *websocket.Conn, netConn net.Conn) {
 		go func() {
-			if tcpConn, ok := conn.NetConn().(*net.TCPConn); ok {
+			if tcpConn, ok := netConn.(*net.TCPConn); ok {
 				// setting linger to 0 to prevent os from doing graceful close
 				_ = tcpConn.SetLinger(0)
 			}
 			// close may or may not block until any buffered data is sent, but in our case
 			// it wont block since we are setting linger to 0 so the moment close returns
 			// we can be sure that connection is killed
-			connCloseCh <- conn.NetConn().Close()
+			connCloseCh <- netConn.Close()
 		}()
 	})
 
-	conn, _, err := websocket.DefaultDialer.DialContext(
-		context.Background(),
-		"ws://"+srv.Endpoint,
-		nil,
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = conn.Close() })
+	conn, _ := dialTestWS(t, "ws://"+srv.Endpoint, nil)
 
 	sender := NewSender(&sharedinternal.NopLogger{})
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
 	// invoke Start to trigger the run goroutine
-	err = sender.Start(ctx, conn)
+	err := sender.Start(ctx, conn)
 	require.NoError(t, err)
 
 	// wait for server to close underlying conn, then schedule send
@@ -86,23 +81,17 @@ func TestWSSenderWriteWSMessageFailure_ConnectionTimeout(t *testing.T) {
 	srv := StartMockServer(t)
 	t.Cleanup(srv.Close)
 
-	conn, _, err := websocket.DefaultDialer.DialContext(
-		context.Background(),
-		"ws://"+srv.Endpoint,
-		nil,
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = conn.Close() })
+	conn, netConn := dialTestWS(t, "ws://"+srv.Endpoint, nil)
 
 	sender := NewSender(&sharedinternal.NopLogger{})
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	err = sender.Start(ctx, conn)
+	err := sender.Start(ctx, conn)
 	require.NoError(t, err)
 
 	// setting a already passed deadline
-	_ = conn.SetWriteDeadline(time.Now().Add(-1 * time.Second))
+	_ = netConn.SetWriteDeadline(time.Now().Add(-1 * time.Second))
 
 	sender.NextMessage().Update(func(msg *protobufs.AgentToServer) {
 		msg.InstanceUid = make([]byte, 1024*1024)
@@ -131,30 +120,21 @@ func TestWSSenderWriteWSMessageFailure_ConnAborted(t *testing.T) {
 
 	// Custom dialer to inject our wrapped connection to simulate this case, since this case is usually hit when
 	// some local software in the system messes with the connection
-	dialer := *websocket.DefaultDialer
 	var connShim *connAbortedErrConn
-	dialer.NetDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	conn, _ := dialTestWS(t, "ws://"+srv.Endpoint, func(ctx context.Context, network, addr string) (net.Conn, error) {
 		c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
 		if err != nil {
 			return nil, err
 		}
 		connShim = &connAbortedErrConn{Conn: c}
 		return connShim, nil
-	}
-
-	conn, _, err := dialer.DialContext(
-		context.Background(),
-		"ws://"+srv.Endpoint,
-		nil,
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = conn.Close() })
+	})
 
 	sender := NewSender(&sharedinternal.NopLogger{})
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	err = sender.Start(ctx, conn)
+	err := sender.Start(ctx, conn)
 	require.NoError(t, err)
 
 	// Enable error injection
@@ -177,6 +157,32 @@ func TestWSSenderWriteWSMessageFailure_ConnAborted(t *testing.T) {
 	var opErr *net.OpError
 	require.True(t, errors.As(stoppingErr, &opErr))
 	require.True(t, opErr.Err == syscall.ECONNABORTED || opErr.Err == syscall.Errno(wsaECONNABORTED))
+}
+
+// dialTestWS dials a WebSocket connection to url, using dialContext to
+// establish the network connection if it is not nil. It returns the WebSocket
+// connection and the network connection it runs on, and closes them when the
+// test ends.
+func dialTestWS(t *testing.T, url string, dialContext func(ctx context.Context, network, addr string) (net.Conn, error)) (*websocket.Conn, net.Conn) {
+	t.Helper()
+	if dialContext == nil {
+		dialContext = (&net.Dialer{}).DialContext
+	}
+	var netConn net.Conn
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := dialContext(ctx, network, addr)
+			netConn = c
+			return c, err
+		},
+	}
+	conn, _, err := websocket.Dial(context.Background(), url, &websocket.DialOptions{
+		HTTPClient: &http.Client{Transport: transport},
+	})
+	require.NoError(t, err)
+	conn.SetReadLimit(-1)
+	t.Cleanup(func() { _ = conn.CloseNow() })
+	return conn, netConn
 }
 
 type connAbortedErrConn struct {

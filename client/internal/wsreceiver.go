@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 	"github.com/open-telemetry/opamp-go/client/types"
 	"github.com/open-telemetry/opamp-go/internal"
 	"github.com/open-telemetry/opamp-go/protobufs"
@@ -112,74 +112,56 @@ func (r *wsReceiver) RetryAfter() time.Duration {
 }
 
 // ReceiverLoop runs the receiver loop.
-// To stop the receiver cancel the context and close the websocket connection
+// To stop the receiver cancel the context. Note that cancelling the context
+// while a read is in progress closes the websocket connection.
 func (r *wsReceiver) ReceiverLoop(ctx context.Context) {
-	type receivedMessage struct {
-		message *protobufs.ServerToAgent
-		err     error
-	}
-
 	defer func() { close(r.stopped) }()
 
 	for {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return
-		default:
-			result := make(chan receivedMessage, 1)
+		}
 
-			// To stop this goroutine, close the websocket connection
-			go func() {
-				var message protobufs.ServerToAgent
-				err := r.receiveMessage(ctx, &message)
-				result <- receivedMessage{&message, err}
-			}()
-
-			select {
-			case <-ctx.Done():
+		var message protobufs.ServerToAgent
+		if err := r.receiveMessage(ctx, &message); err != nil {
+			if isAttestationFailure(err) {
+				// The spec requires terminating the connection. Close now,
+				// without the closing handshake, so the sender cannot write
+				// more messages to the untrusted server meanwhile.
+				r.logger.Errorf(ctx, "Payload trust verification failed; terminating connection: %v", err)
+				if r.conn != nil {
+					_ = r.conn.CloseNow()
+				}
+				r.attestationFailure = true
 				return
-			case res := <-result:
-				if res.err != nil {
-					if isAttestationFailure(res.err) {
-						// The spec requires terminating the connection.
-						// Close now so the sender cannot write more
-						// messages to the untrusted server meanwhile.
-						r.logger.Errorf(ctx, "Payload trust verification failed; terminating connection: %v", res.err)
-						if r.conn != nil {
-							_ = r.conn.Close()
-						}
-						r.attestationFailure = true
-						return
-					}
-					if !websocket.IsCloseError(res.err, websocket.CloseNormalClosure) {
-						r.logger.Errorf(ctx, "Unexpected error while receiving: %v", res.err)
-						// Likely a server that cannot sign; back off.
-						if r.attestation != nil {
-							r.connectionError = true
-						}
-					}
-					return
-				}
-				if r.retryAfter.Defined {
-					// Keep reading for the WebSocket close handshake.
-					continue
-				}
-
-				r.retryAfter = r.processor.ProcessReceivedMessage(ctx, res.message)
-				if r.retryAfter.Defined && r.onThrottle != nil {
-					r.onThrottle()
+			}
+			if ctx.Err() == nil && websocket.CloseStatus(err) != websocket.StatusNormalClosure {
+				r.logger.Errorf(ctx, "Unexpected error while receiving: %v", err)
+				// Likely a server that cannot sign; back off.
+				if r.attestation != nil {
+					r.connectionError = true
 				}
 			}
+			return
+		}
+		if r.retryAfter.Defined {
+			// Keep reading for the WebSocket close handshake.
+			continue
+		}
+
+		r.retryAfter = r.processor.ProcessReceivedMessage(ctx, &message)
+		if r.retryAfter.Defined && r.onThrottle != nil {
+			r.onThrottle()
 		}
 	}
 }
 
 func (r *wsReceiver) receiveMessage(ctx context.Context, msg *protobufs.ServerToAgent) error {
-	mt, bytes, err := r.conn.ReadMessage()
+	mt, bytes, err := r.conn.Read(ctx)
 	if err != nil {
 		return err
 	}
-	if mt != websocket.BinaryMessage {
+	if mt != websocket.MessageBinary {
 		return fmt.Errorf("unsupported message type: %v", mt)
 	}
 	protoBytes, err := internal.StripWSMessageHeader(bytes)

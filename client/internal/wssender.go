@@ -3,10 +3,11 @@ package internal
 import (
 	"context"
 	"errors"
+	"net"
 	"sync/atomic"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/open-telemetry/opamp-go/client/types"
@@ -54,7 +55,7 @@ func NewSender(logger types.Logger) *WSSender {
 // earlier. To stop the WSSender cancel the ctx.
 func (s *WSSender) Start(ctx context.Context, conn *websocket.Conn) error {
 	s.conn = conn
-	err := s.sendNextMessage(ctx)
+	err := s.sendNextMessage(context.WithoutCancel(ctx))
 
 	// Run the sender in the background.
 	s.stopped = make(chan struct{})
@@ -125,8 +126,14 @@ out:
 		case <-s.heartbeatIntervalUpdated:
 			// trigger heartbeat timer reset
 		case <-s.hasPendingMessage:
-			if err := s.sendNextMessage(ctx); err != nil {
-				if isConnectionResetError(err) {
+			// Cancelling ctx must not interrupt a write in progress: the
+			// WebSocket library would close the connection, preventing the
+			// closing handshake below.
+			if err := s.sendNextMessage(context.WithoutCancel(ctx)); err != nil {
+				// The WebSocket library reports net.ErrClosed instead of the
+				// original error once the connection has been closed, e.g. by
+				// a failed read.
+				if isConnectionResetError(err) || errors.Is(err, net.ErrClosed) {
 					s.err = err
 					break out
 				}
@@ -142,9 +149,7 @@ out:
 			default:
 			}
 
-			if err := s.sendCloseMessage(); err != nil && err != websocket.ErrCloseSent {
-				s.err = err
-			}
+			s.startClosingHandshake(ctx)
 			break out
 		}
 	}
@@ -153,12 +158,18 @@ out:
 	close(s.stopped)
 }
 
-func (s *WSSender) sendCloseMessage() error {
-	return s.conn.WriteControl(
-		websocket.CloseMessage,
-		websocket.FormatCloseMessage(websocket.CloseNormalClosure, "Normal closure"),
-		time.Now().Add(defaultSendCloseMessageTimeout),
-	)
+// startClosingHandshake sends a close message to the Server in the
+// background. The WebSocket library then waits for the Server's close
+// message, which the receiver reads; the caller bounds that wait by cancelling
+// the receiver, which closes the connection.
+func (s *WSSender) startClosingHandshake(ctx context.Context) {
+	conn := s.conn
+	go func() {
+		err := conn.Close(websocket.StatusNormalClosure, "Normal closure")
+		if err != nil && !errors.Is(err, net.ErrClosed) {
+			s.logger.Debugf(context.WithoutCancel(ctx), "WebSocket closing handshake did not complete: %v", err)
+		}
+	}()
 }
 
 func (s *WSSender) sendNextMessage(ctx context.Context) error {
@@ -171,7 +182,7 @@ func (s *WSSender) sendNextMessage(ctx context.Context) error {
 }
 
 func (s *WSSender) sendMessage(ctx context.Context, msg *protobufs.AgentToServer) error {
-	if err := internal.WriteWSMessage(s.conn, msg, s.maxMessageSize); err != nil {
+	if err := internal.WriteWSMessage(ctx, s.conn, msg, s.maxMessageSize); err != nil {
 		s.logger.Errorf(ctx, "Cannot write WS message: %v", err)
 		return err
 	}

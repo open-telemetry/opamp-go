@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -25,7 +25,7 @@ import (
 func runAttestedReceiver(t *testing.T, v signing.Verifier, serve func(conn *websocket.Conn)) (*wsReceiver, *websocket.Conn) {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
 		}
@@ -33,9 +33,10 @@ func runAttestedReceiver(t *testing.T, v signing.Verifier, serve func(conn *webs
 	}))
 	t.Cleanup(srv.Close)
 
-	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	conn, _, err := websocket.Dial(context.Background(), "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
 	require.NoError(t, err)
-	t.Cleanup(func() { conn.Close() })
+	conn.SetReadLimit(-1)
+	t.Cleanup(func() { _ = conn.CloseNow() })
 
 	callbacks := types.Callbacks{}
 	callbacks.SetDefaults()
@@ -58,7 +59,7 @@ func runAttestedReceiver(t *testing.T, v signing.Verifier, serve func(conn *webs
 
 func writeProto(t *testing.T, conn *websocket.Conn, m proto.Message) {
 	t.Helper()
-	require.NoError(t, conn.WriteMessage(websocket.BinaryMessage, mustMarshal(t, m)))
+	require.NoError(t, conn.Write(context.Background(), websocket.MessageBinary, mustMarshal(t, m)))
 }
 
 func TestWSReceiverAttestationFailureClosesConnection(t *testing.T) {
@@ -69,7 +70,7 @@ func TestWSReceiverAttestationFailureClosesConnection(t *testing.T) {
 	assert.True(t, r.WasAttestationFailure())
 	assert.False(t, r.WasConnectionError())
 	assert.False(t, r.WasAttested())
-	assert.Error(t, conn.WriteMessage(websocket.BinaryMessage, []byte{0}), "the connection was closed")
+	assert.Error(t, conn.Write(context.Background(), websocket.MessageBinary, []byte{0}), "the connection was closed")
 }
 
 func TestWSReceiverAttestedThenNormalClose(t *testing.T) {
@@ -77,7 +78,7 @@ func TestWSReceiverAttestedThenNormalClose(t *testing.T) {
 	s := pki.signer(t)
 	r, _ := runAttestedReceiver(t, pki.verifier(t), func(c *websocket.Conn) {
 		writeProto(t, c, signedMsg(t, s, plainMsg, true))
-		_ = c.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+		_ = c.Close(websocket.StatusNormalClosure, "")
 	})
 	assert.True(t, r.WasAttested())
 	assert.False(t, r.WasAttestationFailure())
@@ -89,7 +90,7 @@ func TestWSReceiverAbnormalCloseIsConnectionError(t *testing.T) {
 	s := pki.signer(t)
 	r, _ := runAttestedReceiver(t, pki.verifier(t), func(c *websocket.Conn) {
 		writeProto(t, c, signedMsg(t, s, plainMsg, true))
-		_ = c.Close() // no close handshake
+		_ = c.CloseNow() // no close handshake
 	})
 	assert.True(t, r.WasAttested())
 	assert.True(t, r.WasConnectionError())

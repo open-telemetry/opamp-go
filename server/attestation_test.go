@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -137,24 +137,24 @@ func TestAttestationCapabilityHelpers(t *testing.T) {
 }
 
 // wsPair returns a server-side and client-side websocket connection pair.
-func wsPair(t *testing.T) (*websocket.Conn, *websocket.Conn) {
+func wsPair(t *testing.T) (*websocket.Conn, *wsTestConn) {
 	t.Helper()
 	serverConns := make(chan *websocket.Conn, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		conn, err := websocket.Accept(w, r, nil)
 		if err == nil {
 			serverConns <- conn
 		}
 	}))
 	t.Cleanup(srv.Close)
-	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	client, _, err := dialURL("ws"+strings.TrimPrefix(srv.URL, "http"), false)
 	require.NoError(t, err)
 	server := <-serverConns
-	t.Cleanup(func() { client.Close(); server.Close() })
+	t.Cleanup(func() { _ = client.Close(); _ = server.CloseNow() })
 	return server, client
 }
 
-func readWS(t *testing.T, conn *websocket.Conn, m proto.Message) {
+func readWS(t *testing.T, conn *wsTestConn, m proto.Message) {
 	t.Helper()
 	_, b, err := conn.ReadMessage()
 	require.NoError(t, err)
@@ -164,7 +164,7 @@ func readWS(t *testing.T, conn *websocket.Conn, m proto.Message) {
 func TestWSConnectionSendAttested(t *testing.T) {
 	pki := newAttestPKI(t)
 	serverConn, clientConn := wsPair(t)
-	conn := newWSConnection(serverConn, sharedinternal.DefaultMaxMessageSize, true)
+	conn := newWSConnection(serverConn, nil, sharedinternal.DefaultMaxMessageSize, true)
 	ctx := context.Background()
 
 	require.ErrorIs(t, conn.Send(ctx, attestMsg), ErrSendBeforeNegotiated)
@@ -191,7 +191,7 @@ func TestWSConnectionSendAttested(t *testing.T) {
 func TestWSConnectionChainSurvivesFailedWrite(t *testing.T) {
 	pki := newAttestPKI(t)
 	serverConn, clientConn := wsPair(t)
-	conn := newWSConnection(serverConn, 4096, true)
+	conn := newWSConnection(serverConn, nil, 4096, true)
 	ctx := context.Background()
 	conn.enableSigning(newConnectionSigningState(ctx, pki.signer(t), false))
 	conn.markNegotiated()
@@ -212,7 +212,7 @@ func TestWSConnectionChainSurvivesFailedWrite(t *testing.T) {
 
 func TestWSConnectionSendWithoutSigner(t *testing.T) {
 	serverConn, clientConn := wsPair(t)
-	conn := newWSConnection(serverConn, sharedinternal.DefaultMaxMessageSize, false)
+	conn := newWSConnection(serverConn, nil, sharedinternal.DefaultMaxMessageSize, false)
 	require.NoError(t, conn.Send(context.Background(), attestMsg))
 	var got protobufs.ServerToAgent
 	readWS(t, clientConn, &got)
@@ -227,7 +227,7 @@ func TestWSConnectionSendWithoutSigner(t *testing.T) {
 
 func TestWSConnectionSendSignerError(t *testing.T) {
 	serverConn, _ := wsPair(t)
-	conn := newWSConnection(serverConn, sharedinternal.DefaultMaxMessageSize, true)
+	conn := newWSConnection(serverConn, nil, sharedinternal.DefaultMaxMessageSize, true)
 	boom := errors.New("signer down")
 	conn.enableSigning(newConnectionSigningState(context.Background(), signerFunc(func(context.Context, []byte) (signing.SignResult, error) {
 		return signing.SignResult{}, boom
@@ -332,14 +332,14 @@ func TestServerPlainHTTPAttestation(t *testing.T) {
 	})
 }
 
-func dialAndSend(t *testing.T, settings *StartSettings, caps uint64) *websocket.Conn {
+func dialAndSend(t *testing.T, settings *StartSettings, caps uint64) *wsTestConn {
 	t.Helper()
 	conn, _, err := dialClient(settings)
 	require.NoError(t, err)
 	t.Cleanup(func() { conn.Close() })
 	b, err := proto.Marshal(&protobufs.AgentToServer{InstanceUid: testInstanceUid, Capabilities: caps})
 	require.NoError(t, err)
-	require.NoError(t, conn.WriteMessage(websocket.BinaryMessage, b))
+	require.NoError(t, conn.WriteMessage(websocket.MessageBinary, b))
 	return conn
 }
 
