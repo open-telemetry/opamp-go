@@ -22,10 +22,29 @@ import (
 )
 
 func TestWSClientRejectsTruncatedDeflateMessage(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		finalBlock   bool
+		missingBytes uint16
+	}{
+		{name: "nonfinal stored block", missingBytes: 10},
+		// Six missing bytes fit inside the verifier's nine-byte synthetic
+		// suffix, while Coder's four-byte suffix completes the protobuf field.
+		{name: "final stored block", finalBlock: true, missingBytes: 6},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			testWSClientRejectsTruncatedDeflateMessage(t, tt.finalBlock, tt.missingBytes)
+		})
+	}
+}
+
+func testWSClientRejectsTruncatedDeflateMessage(t *testing.T, finalBlock bool, missingBytes uint16) {
+	t.Helper()
 	const validCapability = "test.opamp.valid"
+	const validFinalCapability = "test.opamp.validfinal"
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	var firstConnection atomic.Bool
+	var connections atomic.Uint32
 	peerErrors := make(chan error, 1)
 	reportPeerError := func(err error) {
 		select {
@@ -43,7 +62,8 @@ func TestWSClientRejectsTruncatedDeflateMessage(t *testing.T) {
 			return
 		}
 		defer peer.CloseNow()
-		if !firstConnection.Swap(true) {
+		connection := connections.Add(1)
+		if connection == 1 || connection == 2 && finalBlock {
 			_, data, err := peer.Read(ctx)
 			if err != nil {
 				reportPeerError(err)
@@ -54,17 +74,25 @@ func TestWSClientRejectsTruncatedDeflateMessage(t *testing.T) {
 				reportPeerError(err)
 				return
 			}
-			valid, err := wsTestDeflateFrame(initial.InstanceUid, validCapability, false)
+			capability := validCapability
+			if connection == 2 {
+				capability = validFinalCapability
+			}
+			valid, err := wsTestDeflateFrame(initial.InstanceUid, capability, connection == 2, 0)
 			if err != nil {
 				reportPeerError(err)
 				return
 			}
-			malformed, err := wsTestDeflateFrame(initial.InstanceUid, "test.opamp.truncated", true)
-			if err != nil {
-				reportPeerError(err)
-				return
+			frames := valid
+			if connection == 1 {
+				malformed, err := wsTestDeflateFrame(initial.InstanceUid, "test.opamp.truncated", finalBlock, missingBytes)
+				if err != nil {
+					reportPeerError(err)
+					return
+				}
+				frames = append(frames, malformed...)
 			}
-			if _, err := recorder.Conn().Write(append(valid, malformed...)); err != nil {
+			if _, err := recorder.Conn().Write(frames); err != nil {
 				reportPeerError(err)
 				return
 			}
@@ -82,7 +110,7 @@ func TestWSClientRejectsTruncatedDeflateMessage(t *testing.T) {
 		connected    bool
 		capabilities []string
 	}
-	events := make(chan event, 3)
+	events := make(chan event, 4)
 	client := NewWebSocket(nil)
 	startClient(t, types.StartSettings{
 		OpAMPServerURL:    srv.URL,
@@ -101,7 +129,13 @@ func TestWSClientRejectsTruncatedDeflateMessage(t *testing.T) {
 		_ = client.Stop(stopCtx)
 	}()
 
-	for _, want := range []event{{connected: true}, {capabilities: []string{validCapability}}, {connected: true}} {
+	wantEvents := []event{{connected: true}, {capabilities: []string{validCapability}}, {connected: true}}
+	if finalBlock {
+		// A valid BFINAL can leave its padding unread. Send that control after
+		// reconnecting so an unrelated padding error cannot mask the bad frame.
+		wantEvents = append(wantEvents, event{capabilities: []string{validFinalCapability}})
+	}
+	for _, want := range wantEvents {
 		select {
 		case got := <-events:
 			require.Equal(t, want, got, "expected the valid compressed message to reach OnMessage and the malformed message to trigger a reconnect")
@@ -113,7 +147,7 @@ func TestWSClientRejectsTruncatedDeflateMessage(t *testing.T) {
 	}
 }
 
-func wsTestDeflateFrame(instanceUID []byte, capability string, truncated bool) ([]byte, error) {
+func wsTestDeflateFrame(instanceUID []byte, capability string, finalBlock bool, missingBytes uint16) ([]byte, error) {
 	payload, err := proto.MarshalOptions{}.MarshalAppend([]byte{0}, &protobufs.ServerToAgent{
 		InstanceUid:        instanceUID,
 		CustomCapabilities: &protobufs.CustomCapabilities{Capabilities: []string{capability}},
@@ -121,21 +155,23 @@ func wsTestDeflateFrame(instanceUID []byte, capability string, truncated bool) (
 	if err != nil {
 		return nil, err
 	}
-	var missingBytes int
-	if truncated {
+	if missingBytes != 0 {
 		// Coder's four-byte synthetic DEFLATE tail can complete this unknown
 		// protobuf field even though the DEFLATE block itself is still incomplete.
 		payload = protowire.AppendTag(payload, 100, protowire.BytesType)
 		payload = protowire.AppendVarint(payload, 4)
-		missingBytes = 10
 	}
-	blockLength := uint16(len(payload) + missingBytes)
-	compressed := binary.LittleEndian.AppendUint16([]byte{0}, blockLength)
+	blockLength := uint16(len(payload)) + missingBytes
+	var blockHeader byte
+	if finalBlock {
+		blockHeader = 1 // BFINAL
+	}
+	compressed := binary.LittleEndian.AppendUint16([]byte{blockHeader}, blockLength)
 	compressed = binary.LittleEndian.AppendUint16(compressed, ^blockLength)
 	compressed = append(compressed, payload...)
-	if !truncated {
+	if missingBytes == 0 {
 		// The empty stored block ends with the four bytes omitted on the wire
-		// by permessage-deflate. The receiver reconstructs those bytes.
+		// by permessage-deflate, including after a valid BFINAL block.
 		compressed = append(compressed, 0)
 	}
 	if len(compressed) > 125 {

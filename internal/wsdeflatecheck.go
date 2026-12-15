@@ -3,6 +3,7 @@ package internal
 import (
 	"compress/flate"
 	"context"
+	"errors"
 	"io"
 	"math"
 	"strings"
@@ -17,74 +18,99 @@ var wsDeflateReaderPool = sync.Pool{
 	New: func() any { return flate.NewReader(emptyWSDeflateSource) },
 }
 
-// wsDeflateCheck independently checks one no-context-takeover message. The
-// pipe lets the frame reader feed compressed bytes without saving the message.
+// wsDeflateCheck checks one no-context-takeover message. Feeding both decoders
+// through pipes avoids retaining the compressed message.
 type wsDeflateCheck struct {
-	input *io.PipeWriter
-	done  chan struct{}
-	err   error // Read only after done is closed.
+	wire     *io.PipeWriter
+	withTail *io.PipeWriter
+	done     chan struct{}
+	err      error // Read only after done is closed.
 }
 
 func newWSDeflateCheck(ctx context.Context, maxMessageSize int64) *wsDeflateCheck {
-	compressed, input := io.Pipe()
-	check := &wsDeflateCheck{input: input, done: make(chan struct{})}
+	wire, wireInput := io.Pipe()
+	compressed, tailInput := io.Pipe()
+	check := &wsDeflateCheck{wire: wireInput, withTail: tailInput, done: make(chan struct{})}
 	stop := context.AfterFunc(ctx, func() {
-		_ = input.CloseWithError(context.Cause(ctx))
+		check.closeInputs(context.Cause(ctx))
 	})
-
+	limit := ResolveMaxMessageSize(maxMessageSize)
+	finished := make(chan wsDeflateResult, 1)
+	go func() {
+		defer compressed.Close()
+		// Restore the permessage-deflate suffix and add a final empty block.
+		const tail = "\x00\x00\xff\xff\x01\x00\x00\xff\xff"
+		finished <- readWSDeflate(io.MultiReader(compressed, strings.NewReader(tail)), limit)
+	}()
 	go func() {
 		defer close(check.done)
-		defer compressed.Close()
 		defer stop()
-
-		// Restore the permessage-deflate suffix and add a final empty block.
-		// A stream ending before it can consume that block must report an
-		// error, unless it already ended cleanly with its own final block.
-		const tail = "\x00\x00\xff\xff\x01\x00\x00\xff\xff"
-		suffix := strings.NewReader(tail)
-		decoder := wsDeflateReaderPool.Get().(io.ReadCloser)
-		resetter := decoder.(flate.Resetter)
-		_ = resetter.Reset(io.MultiReader(compressed, suffix), nil)
-		defer func() {
-			_ = decoder.Close()
-			_ = resetter.Reset(emptyWSDeflateSource, nil)
-			wsDeflateReaderPool.Put(decoder)
-		}()
-
-		var decoded io.Reader = decoder
-		limit := ResolveMaxMessageSize(maxMessageSize)
-		if limit >= 0 && limit < math.MaxInt64 {
-			decoded = io.LimitReader(decoder, limit+1)
-		}
-		n, err := io.Copy(io.Discard, decoded)
-		if limit >= 0 && n > limit {
-			// Leave oversize wire data to Coder's existing size limit.
-			if suffix.Len() == len(tail) {
-				return
+		raw := readWSDeflate(wire, limit)
+		// The raw decoder can stop early. Unblock the frame reader before
+		// waiting for the other decoder.
+		_ = wire.Close()
+		oversize := limit >= 0 && raw.size > limit
+		if oversize || !errors.Is(raw.err, io.ErrUnexpectedEOF) {
+			_ = tailInput.CloseWithError(context.Canceled)
+			<-finished
+			// Coder enforces the limit when the wire alone exceeds it.
+			if !oversize {
+				check.err = raw.err
 			}
-			// A malformed block can decode our extra suffix bytes as payload.
-			// Coder uses a shorter suffix and might not see the same overage.
-			// Once the suffix has started, no more peer bytes can be read.
-			if err == nil {
-				_, err = io.Copy(io.Discard, decoder)
-			}
+			return
 		}
-		check.err = err
+
+		// A valid sync-flushed message needs the synthetic tail to finish,
+		// but that tail must not contribute any decoded payload. A truncated
+		// block can otherwise consume those bytes and appear to end normally.
+		strict := <-finished
+		check.err = strict.err
+		if check.err == nil && strict.size != raw.size {
+			check.err = io.ErrUnexpectedEOF
+		}
 	}()
 	return check
 }
 
+type wsDeflateResult struct {
+	size int64
+	err  error
+}
+
+func readWSDeflate(source io.Reader, limit int64) wsDeflateResult {
+	decoder := wsDeflateReaderPool.Get().(io.ReadCloser)
+	resetter := decoder.(flate.Resetter)
+	_ = resetter.Reset(source, nil)
+	defer func() {
+		_ = decoder.Close()
+		_ = resetter.Reset(emptyWSDeflateSource, nil)
+		wsDeflateReaderPool.Put(decoder)
+	}()
+	var decoded io.Reader = decoder
+	if limit >= 0 && limit < math.MaxInt64 {
+		decoded = io.LimitReader(decoder, limit+1)
+	}
+	n, err := io.Copy(io.Discard, decoded)
+	return wsDeflateResult{size: n, err: err}
+}
+
 func (c *wsDeflateCheck) write(p []byte) {
-	// Validation may already be done. Its result is reported by finish.
-	_, _ = c.input.Write(p)
+	// Either decoder can stop early. Feed the other one if it is still active.
+	_, _ = c.wire.Write(p)
+	_, _ = c.withTail.Write(p)
 }
 
 func (c *wsDeflateCheck) finish() error {
-	_ = c.input.Close()
+	c.closeInputs(nil)
 	<-c.done
 	return c.err
 }
 
 func (c *wsDeflateCheck) abort() {
-	_ = c.input.CloseWithError(context.Canceled)
+	c.closeInputs(context.Canceled)
+}
+
+func (c *wsDeflateCheck) closeInputs(err error) {
+	_ = c.wire.CloseWithError(err)
+	_ = c.withTail.CloseWithError(err)
 }

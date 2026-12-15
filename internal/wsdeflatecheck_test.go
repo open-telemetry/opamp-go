@@ -20,9 +20,13 @@ func TestWSDeflateCheckRequiresCompleteStream(t *testing.T) {
 		err   error
 	}{
 		{name: "valid", end: []byte{0}, limit: 3},
+		{name: "valid final block", end: []byte{1, 1, 0, 0xfe, 0xff, 'd'}, limit: 4},
 		{name: "truncated", end: truncated, limit: -1, err: io.ErrUnexpectedEOF},
 		// Coder would decode "abcd" plus its four synthetic suffix bytes.
 		{name: "truncated at Coder limit", end: truncated, limit: 8, err: io.ErrUnexpectedEOF},
+		{name: "final block eats part of suffix", end: []byte{1, 7, 0, 0xf8, 0xff, 'd'}, limit: -1, err: io.ErrUnexpectedEOF},
+		{name: "final block eats full suffix", end: []byte{1, 10, 0, 0xf5, 0xff, 'd'}, limit: -1, err: io.ErrUnexpectedEOF},
+		{name: "nonfinal block eats empty block length", end: []byte{0, 5, 0, 0xfa, 0xff, 'd'}, limit: 8, err: io.ErrUnexpectedEOF},
 		{name: "oversize", end: []byte{0}, limit: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
