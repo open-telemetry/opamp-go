@@ -370,17 +370,19 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 const maxRetainedReadBuf = 64 << 10
 
 // readWSMessage reads the next message from wsConn into buf. The message type
-// is returned as an int for OnReadMessageError; it is -1 when the read fails.
-// The returned bytes alias buf.
+// is returned as an int for OnReadMessageError: as with gorilla/websocket, it
+// is -1 when the read fails before a message starts. When it fails during a
+// message, the part of the message that was read is returned. The returned
+// bytes alias buf.
 func readWSMessage(ctx context.Context, wsConn *websocket.Conn, buf *bytes.Buffer) (int, []byte, error) {
 	if buf.Cap() > maxRetainedReadBuf {
 		*buf = bytes.Buffer{}
 	}
 	mt, msgBytes, err := internal.ReadWSMessage(ctx, wsConn, buf)
-	if err != nil {
+	if mt == 0 {
 		return -1, nil, err
 	}
-	return int(mt), msgBytes, nil
+	return int(mt), msgBytes, err
 }
 
 // isUnexpectedCloseError reports whether err is a WebSocket close error with a

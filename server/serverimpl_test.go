@@ -526,10 +526,14 @@ func TestServerReceiveSendErrorMessage(t *testing.T) {
 
 func TestServerUnexpectedCloseCallsOnReadMessageError(t *testing.T) {
 	var readErr atomic.Value
+	var readMT atomic.Int64
+	var readBytes atomic.Value
 	callbacks := types.Callbacks{
 		OnConnecting: func(request *http.Request) types.ConnectionResponse {
 			return types.ConnectionResponse{Accept: true, ConnectionCallbacks: types.ConnectionCallbacks{
 				OnReadMessageError: func(conn types.Connection, mt int, msgByte []byte, err error) {
+					readMT.Store(int64(mt))
+					readBytes.Store(msgByte)
 					readErr.Store(err)
 				},
 			}}
@@ -548,6 +552,55 @@ func TestServerUnexpectedCloseCallsOnReadMessageError(t *testing.T) {
 
 	eventually(t, func() bool { return readErr.Load() != nil })
 	assert.Equal(t, websocket.StatusGoingAway, websocket.CloseStatus(readErr.Load().(error)))
+	// No message had started.
+	assert.Equal(t, int64(-1), readMT.Load())
+	assert.Nil(t, readBytes.Load().([]byte))
+}
+
+func TestServerTruncatedMessageCallsOnReadMessageError(t *testing.T) {
+	type readError struct {
+		mt  int
+		msg []byte
+		err error
+	}
+	readErrs := make(chan readError, 1)
+	callbacks := types.Callbacks{
+		OnConnecting: func(request *http.Request) types.ConnectionResponse {
+			return types.ConnectionResponse{Accept: true, ConnectionCallbacks: types.ConnectionCallbacks{
+				OnReadMessageError: func(conn types.Connection, mt int, msg []byte, err error) {
+					select {
+					case readErrs <- readError{mt, msg, err}:
+					default:
+					}
+				},
+			}}
+		},
+	}
+
+	settings := &StartSettings{Settings: Settings{Callbacks: callbacks}}
+	srv := startServer(t, settings)
+	defer srv.Stop(context.Background())
+
+	conn, _, err := dialClient(settings)
+	require.NoError(t, err)
+
+	// Send the start of a message, then drop the connection.
+	w, err := conn.Conn.Writer(context.Background(), websocket.MessageBinary)
+	require.NoError(t, err)
+	part := bytes.Repeat([]byte{'x'}, 64<<10)
+	_, err = w.Write(part)
+	require.NoError(t, err)
+	_ = conn.Conn.CloseNow()
+
+	select {
+	case got := <-readErrs:
+		require.Error(t, got.err)
+		assert.Equal(t, int(websocket.MessageBinary), got.mt)
+		assert.NotEmpty(t, got.msg, "the part of the message that was read")
+		assert.True(t, bytes.Equal(part[:len(got.msg)], got.msg), "the partial message differs from what was sent")
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnReadMessageError was not called")
+	}
 }
 
 func TestServerWebSocketRequestMessageSizeLimit(t *testing.T) {

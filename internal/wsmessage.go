@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 
 	"github.com/coder/websocket"
 	"google.golang.org/protobuf/proto"
@@ -71,6 +72,12 @@ func WriteWSMessage(ctx context.Context, conn *websocket.Conn, msg proto.Message
 // contents, and returns the message type and the message bytes. The bytes
 // alias buf and are only valid until buf is modified.
 //
+// If reading fails before a message starts, the message type is 0 and there
+// are no bytes. If it fails during a message, they are the message's type and
+// the part of it that was read. Bytes returned with the error by the failing
+// read are left out: github.com/coder/websocket returns the payload of a frame
+// it could not read completely without unmasking it.
+//
 // Reusing buf across messages avoids growing a new buffer for every message,
 // and keeps the number of reads per message, each of which costs a timer when
 // ctx can be cancelled, independent of the message size.
@@ -80,10 +87,20 @@ func ReadWSMessage(ctx context.Context, conn *websocket.Conn, buf *bytes.Buffer)
 		return 0, nil, err
 	}
 	buf.Reset()
-	if _, err := buf.ReadFrom(r); err != nil {
-		return 0, nil, err
+	for {
+		if buf.Available() < bytes.MinRead {
+			buf.Grow(bytes.MinRead)
+		}
+		p := buf.AvailableBuffer()[:buf.Available()]
+		n, err := r.Read(p)
+		if err != nil && err != io.EOF {
+			return mt, buf.Bytes(), err
+		}
+		buf.Write(p[:n]) // Appends p in place.
+		if err == io.EOF {
+			return mt, buf.Bytes(), nil
+		}
 	}
-	return mt, buf.Bytes(), nil
 }
 
 // WSReadLimit converts an OpAMP max message size (negative means unlimited)
