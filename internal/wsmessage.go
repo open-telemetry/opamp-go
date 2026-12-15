@@ -7,8 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sync"
-	"time"
 
 	"github.com/coder/websocket"
 	"google.golang.org/protobuf/proto"
@@ -74,24 +72,15 @@ func WriteWSMessage(ctx context.Context, conn *websocket.Conn, msg proto.Message
 // while it waits for a message.
 const maxRetainedWSReadBuf = 64 << 10
 
-// largeWSReadBufIdleTimeout is how long a WSMessageReader keeps a read buffer
-// larger than maxRetainedWSReadBuf while it waits for the next message.
-var largeWSReadBufIdleTimeout = time.Second
-
 // WSMessageReader reads WebSocket messages into a buffer that it reuses.
 //
-// Reusing the buffer avoids growing a new one for every message, and keeps the
-// number of reads per message, each of which costs a timer when the context
-// can be cancelled, independent of the message size. A buffer grown for a
-// large message is released once the connection has waited
-// largeWSReadBufIdleTimeout for the next message, so that an idle connection
-// does not hold on to it, and right away after a message that did not need
-// it. Large messages that follow each other closely reuse it.
+// Reusing small buffers avoids growing a new one for every message. Before
+// reading the next message, the reader releases buffers larger than
+// maxRetainedWSReadBuf so an idle or stalled connection cannot retain them.
 //
 // The zero value is ready to use. A WSMessageReader must not be used
 // concurrently.
 type WSMessageReader struct {
-	mu  sync.Mutex // guards buf against the idle timer
 	buf bytes.Buffer
 }
 
@@ -104,34 +93,15 @@ type WSMessageReader struct {
 // read are left out: github.com/coder/websocket returns the payload of a frame
 // it could not read completely without unmasking it.
 func (r *WSMessageReader) ReadMessage(ctx context.Context, conn *websocket.Conn) (websocket.MessageType, []byte, error) {
-	r.mu.Lock()
-	var idle *time.Timer
 	if r.buf.Cap() > maxRetainedWSReadBuf {
-		if r.buf.Len() <= maxRetainedWSReadBuf {
-			// The last message did not need the large buffer.
-			r.buf = bytes.Buffer{}
-		} else {
-			idle = time.AfterFunc(largeWSReadBufIdleTimeout, func() {
-				r.mu.Lock()
-				defer r.mu.Unlock()
-				r.buf = bytes.Buffer{}
-			})
-		}
+		r.buf = bytes.Buffer{}
 	}
-	r.mu.Unlock()
 
 	mt, rd, err := conn.Reader(ctx)
-	if idle != nil {
-		idle.Stop()
-	}
 	if err != nil {
 		return 0, nil, err
 	}
 
-	// If the idle timer fired, or is about to, it may release the buffer
-	// after this message has been read; the returned bytes stay valid.
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	buf := &r.buf
 	buf.Reset()
 	for {

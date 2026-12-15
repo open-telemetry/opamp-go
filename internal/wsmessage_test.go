@@ -24,7 +24,7 @@ func TestWSMessageReader(t *testing.T) {
 	large := bytes.Repeat([]byte("b"), 100<<10)
 	messages := [][]byte{
 		bytes.Repeat([]byte("a"), 10),
-		large,
+		bytes.Repeat([]byte("b"), 20),
 		large,
 		bytes.Repeat([]byte("c"), 3),
 	}
@@ -59,75 +59,64 @@ func TestWSMessageReader(t *testing.T) {
 	}
 
 	read(messages[0])
+	smallBuffer := &r.buf.Bytes()[0]
 	read(messages[1])
-	largeCap := r.buf.Cap()
-	require.Greater(t, largeCap, maxRetainedWSReadBuf)
+	assert.Same(t, smallBuffer, &r.buf.Bytes()[0], "the small buffer is reused")
 	read(messages[2])
-	assert.Equal(t, largeCap, r.buf.Cap(), "the large buffer is reused for the next large message")
+	require.Greater(t, r.buf.Cap(), maxRetainedWSReadBuf)
 	read(messages[3])
-
-	// After a small message, the large buffer is released before waiting.
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-	defer cancel()
-	_, _, err = r.ReadMessage(ctx, conn)
-	require.Error(t, err)
 	assert.LessOrEqual(t, r.buf.Cap(), maxRetainedWSReadBuf)
 }
 
-func TestWSMessageReaderReleasesBufferWhenIdle(t *testing.T) {
-	orig := largeWSReadBufIdleTimeout
-	largeWSReadBufIdleTimeout = 10 * time.Millisecond
-	t.Cleanup(func() { largeWSReadBufIdleTimeout = orig })
-
+func TestWSMessageReaderReleasesBufferBeforeRead(t *testing.T) {
 	large := bytes.Repeat([]byte("a"), 100<<10)
-	small := []byte("b")
-	sendSmall := make(chan struct{})
+	headerWritten := make(chan error, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := websocket.Accept(w, r, nil)
+		recorder := NewHijackRecorder(w)
+		conn, err := websocket.Accept(recorder, r, nil)
 		if err != nil {
+			headerWritten <- err
 			return
 		}
 		defer conn.CloseNow()
 		if err := conn.Write(r.Context(), websocket.MessageBinary, large); err != nil {
+			headerWritten <- err
 			return
 		}
-		<-sendSmall
-		if err := conn.Write(r.Context(), websocket.MessageBinary, small); err != nil {
+		// Send the header of a one-byte binary message and withhold the payload.
+		_, err = recorder.Conn().Write([]byte{0x82, 0x01})
+		headerWritten <- err
+		if err != nil {
 			return
 		}
 		_, _, _ = conn.Read(r.Context())
 	}))
 	t.Cleanup(srv.Close)
 
-	conn, _, err := websocket.Dial(context.Background(), srv.URL, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, srv.URL, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.CloseNow() })
 	conn.SetReadLimit(-1)
 
 	var r WSMessageReader
-	_, got, err := r.ReadMessage(context.Background(), conn)
+	_, got, err := r.ReadMessage(ctx, conn)
 	require.NoError(t, err)
 	require.Equal(t, large, got)
-
-	done := make(chan []byte)
-	go func() {
-		_, got, err := r.ReadMessage(context.Background(), conn)
-		assert.NoError(t, err)
-		done <- got
-	}()
-
-	// While waiting for the next message, the large buffer is released.
-	assert.Eventually(t, func() bool {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		return r.buf.Cap() <= maxRetainedWSReadBuf
-	}, 5*time.Second, time.Millisecond)
-
-	close(sendSmall)
+	require.Greater(t, r.buf.Cap(), maxRetainedWSReadBuf)
 	select {
-	case got := <-done:
-		assert.Equal(t, small, got)
-	case <-time.After(5 * time.Second):
-		t.Fatal("the next message was not read")
+	case err := <-headerWritten:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
+
+	readCtx, cancelRead := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancelRead()
+	mt, got, err := r.ReadMessage(readCtx, conn)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Equal(t, websocket.MessageBinary, mt)
+	assert.Empty(t, got)
+	assert.LessOrEqual(t, r.buf.Cap(), maxRetainedWSReadBuf)
 }
