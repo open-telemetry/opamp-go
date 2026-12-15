@@ -1429,3 +1429,37 @@ func TestWSTransportIgnoresDefaultTransport(t *testing.T) {
 		assert.NotNil(t, tr.DialContext)
 	})
 }
+
+func TestWSClientBoundsDialAndTLSHandshake(t *testing.T) {
+	srv := internal.StartMockServer(t)
+
+	deadlines := make(chan time.Time, 1)
+	client := NewWebSocket(nil)
+	settings := types.StartSettings{
+		OpAMPServerURL: "ws://" + srv.Endpoint,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			deadline, ok := ctx.Deadline()
+			if !ok {
+				deadline = time.Time{}
+			}
+			select {
+			case deadlines <- deadline:
+			default:
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		},
+	}
+	prepareClient(t, &settings, client)
+	start := time.Now()
+	require.NoError(t, client.Start(context.Background(), settings))
+	t.Cleanup(func() { _ = client.Stop(context.Background()) })
+
+	select {
+	case deadline := <-deadlines:
+		require.False(t, deadline.IsZero(), "the dial context has no deadline")
+		assert.WithinRange(t, deadline, start, time.Now().Add(defaultHandshakeTimeout))
+	case <-time.After(5 * time.Second):
+		t.Fatal("DialContext was not called")
+	}
+	assert.Equal(t, defaultHandshakeTimeout, client.transport.TLSHandshakeTimeout)
+}

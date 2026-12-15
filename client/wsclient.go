@@ -125,6 +125,7 @@ func (c *wsClient) Start(ctx context.Context, settings types.StartSettings) erro
 	if settings.DialContext != nil {
 		c.transport.DialContext = settings.DialContext
 	}
+	c.transport.DialContext = dialWithTimeout(c.transport.DialContext, defaultHandshakeTimeout)
 
 	c.dialOptions = websocket.DialOptions{
 		HTTPClient: &http.Client{
@@ -590,22 +591,39 @@ func (c *wsClient) runUntilStopped(ctx context.Context) {
 // newWSTransport returns the HTTP transport used for the WebSocket opening
 // handshake. It does not derive from http.DefaultTransport: an application may
 // have replaced that with a RoundTripper of another type, or set dial hooks on
-// it that would bypass the client's proxy and TLS settings. Other than for
-// HTTP/2, which WebSocket handshakes cannot use, the settings match those of
-// http.DefaultTransport.
+// it that would bypass the client's proxy and TLS settings. The settings
+// match those of http.DefaultTransport, except that HTTP/2 is disabled, as
+// WebSocket handshakes cannot use it, and that dialing and the TLS handshake
+// may each take up to defaultHandshakeTimeout, as with gorilla/websocket.
 func newWSTransport() *http.Transport {
 	return &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   30 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{KeepAlive: 30 * time.Second}).DialContext,
 		MaxIdleConns:          100,
 		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
+		TLSHandshakeTimeout:   defaultHandshakeTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
 		// A non-nil, empty map disables HTTP/2.
 		TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
+	}
+}
+
+// dialWithTimeout returns a dial function that calls dial, or a default
+// net.Dialer if dial is nil, with a context that times out after timeout.
+//
+// The HTTP transport dials with a context that has neither the deadline nor
+// the cancellation of the opening handshake, so that a late connection can
+// still be reused. Without a timeout, a dial function that relies on its
+// context would never give up, and abandoned dials would pile up across
+// connection attempts.
+func dialWithTimeout(dial func(ctx context.Context, network, addr string) (net.Conn, error), timeout time.Duration) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return dial(ctx, network, addr)
 	}
 }
 
