@@ -237,6 +237,9 @@ func (s *server) httpHandler(w http.ResponseWriter, req *http.Request) {
 	hijackRecorder := internal.NewHijackRecorder(w)
 	var acceptWriter http.ResponseWriter = w
 	if internal.CanHijack(w) {
+		if s.settings.EnableCompression {
+			hijackRecorder.ValidateCompression(s.settings.MaxMessageSize)
+		}
 		acceptWriter = hijackRecorder
 	}
 	conn, err := websocket.Accept(acceptWriter, req, s.wsAcceptOptions)
@@ -247,7 +250,7 @@ func (s *server) httpHandler(w http.ResponseWriter, req *http.Request) {
 
 	// Return from this func to reduce memory usage.
 	// Handle the connection on a separate goroutine.
-	go s.handleWSConnection(req.Context(), conn, hijackRecorder.Conn(), &connectionCallbacks)
+	go s.handleWSConnection(req.Context(), conn, hijackRecorder.Conn(), hijackRecorder.CompressionCheck(), &connectionCallbacks)
 }
 
 // wsCompressionMode returns the WebSocket compression mode for the
@@ -259,7 +262,7 @@ func wsCompressionMode(enableCompression bool) websocket.CompressionMode {
 	return websocket.CompressionDisabled
 }
 
-func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Conn, netConn net.Conn, connectionCallbacks *serverTypes.ConnectionCallbacks) {
+func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Conn, netConn net.Conn, checkCompression func(uint64) error, connectionCallbacks *serverTypes.ConnectionCallbacks) {
 	wsConn.SetReadLimit(internal.WSReadLimit(s.settings.MaxMessageSize))
 	agentConn := newWSConnection(wsConn, netConn, s.settings.MaxMessageSize, s.settings.PayloadSigner != nil)
 
@@ -285,6 +288,7 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 
 	// reader reads the messages from this connection.
 	reader := internal.NewWSMessageReader(s.settings.MaxMessageSize)
+	reader.CompressionCheck = checkCompression
 
 	// Loop until fail to read from the WebSocket connection.
 	for {

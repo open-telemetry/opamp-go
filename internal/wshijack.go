@@ -2,6 +2,8 @@ package internal
 
 import (
 	"bufio"
+	"bytes"
+	"io"
 	"net"
 	"net/http"
 	"time"
@@ -17,6 +19,10 @@ type HijackRecorder struct {
 	initialHeader http.Header
 	upgradeHeader http.Header
 	hijacked      bool
+
+	validateCompression bool
+	maxMessageSize      int64
+	compressed          *wsCompressedReader
 }
 
 // CanHijack reports whether w, or a writer in its Unwrap chain, implements
@@ -40,6 +46,12 @@ func CanHijack(w http.ResponseWriter) bool {
 // NewHijackRecorder returns a HijackRecorder wrapping w.
 func NewHijackRecorder(w http.ResponseWriter) *HijackRecorder {
 	return &HijackRecorder{ResponseWriter: w, initialHeader: w.Header().Clone()}
+}
+
+// ValidateCompression enables checks for negotiated DEFLATE without context takeover.
+func (h *HijackRecorder) ValidateCompression(maxMessageSize int64) {
+	h.validateCompression = true
+	h.maxMessageSize = maxMessageSize
 }
 
 func (h *HijackRecorder) Header() http.Header {
@@ -89,9 +101,29 @@ func (h *HijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		}
 	}
 	h.conn = conn
-	// Accept preserves any buffered bytes and then reads the transport
-	// through the connection returned here.
-	return wsUpgradeConn{conn}, brw, nil
+	upgraded := wsUpgradeConn{Conn: conn}
+	if h.validateCompression {
+		upgraded.compressed = newWSCompressedReader(conn, h.Header(), true, h.maxMessageSize)
+		h.compressed = upgraded.compressed
+		if upgraded.compressed != nil {
+			// Route any prefetched frame bytes through the verifier too. Preserve
+			// them before resetting the reader Coder receives from Hijack.
+			if buffered, _ := brw.Reader.Peek(brw.Reader.Buffered()); len(buffered) > 0 {
+				upgraded.compressed.wire = io.MultiReader(bytes.NewReader(bytes.Clone(buffered)), conn)
+				brw.Reader.Reset(upgraded)
+			}
+		}
+	}
+	return upgraded, brw, nil
+}
+
+// CompressionCheck returns the result of validating a received message, by
+// its one-based position among data messages on this connection.
+func (h *HijackRecorder) CompressionCheck() func(uint64) error {
+	if h.compressed != nil {
+		return h.compressed.checkMessage
+	}
+	return nil
 }
 
 func (h *HijackRecorder) restoreUpgradeHeaders() {

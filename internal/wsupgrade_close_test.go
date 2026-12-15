@@ -29,7 +29,7 @@ func TestWSUpgradeTransportDeliversFragmentsAndPongAfterClose(t *testing.T) {
 	conn, _, err := websocket.Dial(ctx, server.URL, &websocket.DialOptions{
 		HTTPClient: &http.Client{Transport: WSUpgradeTransport{
 			RoundTripper: server.Client().Transport,
-			OnUpgrade:    func(closeFrame func() error) { sendClose = closeFrame },
+			OnUpgrade:    func(closeFrame func() error, _ func(uint64) error) { sendClose = closeFrame },
 		}},
 	})
 	require.NoError(t, err)

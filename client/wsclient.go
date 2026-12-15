@@ -47,12 +47,13 @@ type wsClient struct {
 
 	// HTTP transport and options used to dial the WebSocket, and the
 	// resulting connection.
-	transport     *http.Transport
-	dialOptions   websocket.DialOptions
-	conn          *websocket.Conn
-	connTransport net.Conn
-	sendClose     func() error
-	connMutex     sync.RWMutex
+	transport        *http.Transport
+	dialOptions      websocket.DialOptions
+	conn             *websocket.Conn
+	connTransport    net.Conn
+	sendClose        func() error
+	checkCompression func(uint64) error
+	connMutex        sync.RWMutex
 
 	// proxyFromEnvironment selects the proxy when ProxyURL is not set.
 	// This field is currently only modified during testing.
@@ -339,9 +340,14 @@ func (c *wsClient) tryConnectOnce(ctx context.Context) (retryAfter sharedinterna
 		transport = http.DefaultTransport
 	}
 	var sendClose func() error
+	var checkCompression func(uint64) error
 	httpClient.Transport = sharedinternal.WSUpgradeTransport{
 		RoundTripper: transport,
-		OnUpgrade:    func(closeFrame func() error) { sendClose = closeFrame },
+		OnUpgrade: func(closeFrame func() error, checkMessage func(uint64) error) {
+			sendClose, checkCompression = closeFrame, checkMessage
+		},
+		ValidateCompression: dialOptions.CompressionMode == websocket.CompressionNoContextTakeover,
+		MaxMessageSize:      c.maxMessageSize,
 	}
 	dialOptions.HTTPClient = &httpClient
 
@@ -395,6 +401,7 @@ func (c *wsClient) tryConnectOnce(ctx context.Context) (retryAfter sharedinterna
 	c.connMutex.Lock()
 	c.conn = conn
 	c.sendClose = sendClose
+	c.checkCompression = checkCompression
 	socketMu.Lock()
 	c.connTransport = socket
 	socketMu.Unlock()
@@ -590,6 +597,7 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 		c.url.String(),
 		tofuEnroller,
 	)
+	r.SetCompressionCheck(c.checkCompression)
 
 	// When the wsclient is closed, the context passed to runOneCycle will be canceled.
 	// The receiver should keep running and processing messages

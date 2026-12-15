@@ -82,6 +82,11 @@ func NewWSReceiver(
 	return w
 }
 
+// SetCompressionCheck attaches the upgraded stream's compression checks before Start.
+func (r *wsReceiver) SetCompressionCheck(check func(uint64) error) {
+	r.reader.CompressionCheck = check
+}
+
 // Start starts the receiver loop.
 func (r *wsReceiver) Start(ctx context.Context, onThrottle func()) {
 	r.onThrottle = onThrottle

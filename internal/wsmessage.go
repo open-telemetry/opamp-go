@@ -83,6 +83,10 @@ const maxRetainedWSReadBuf = 64 << 10
 type WSMessageReader struct {
 	buf            bytes.Buffer
 	maxMessageSize int64
+	message        uint64
+	// CompressionCheck reports an invalid compressed message already detected
+	// by the upgraded stream. Set it before using the reader.
+	CompressionCheck func(message uint64) error
 }
 
 // NewWSMessageReader sets the size check applied at the end of a read.
@@ -108,6 +112,7 @@ func (r *WSMessageReader) ReadMessage(ctx context.Context, conn *websocket.Conn)
 	if err != nil {
 		return 0, nil, normalizeWSReadError(err)
 	}
+	r.message++
 
 	buf := &r.buf
 	buf.Reset()
@@ -117,6 +122,13 @@ func (r *WSMessageReader) ReadMessage(ctx context.Context, conn *websocket.Conn)
 		}
 		p := buf.AvailableBuffer()[:buf.Available()]
 		n, err := rd.Read(p)
+		if err != nil && r.CompressionCheck != nil {
+			// Check the recorded result even on EOF. A buffered inflater may
+			// finish decoding before it sees the underlying stream's error.
+			if validationErr := r.CompressionCheck(r.message); validationErr != nil {
+				return mt, buf.Bytes(), normalizeWSReadError(validationErr)
+			}
+		}
 		if err != nil && err != io.EOF {
 			return mt, buf.Bytes(), normalizeWSReadError(err)
 		}
@@ -131,6 +143,10 @@ func (r *WSMessageReader) ReadMessage(ctx context.Context, conn *websocket.Conn)
 func normalizeWSReadError(err error) error {
 	if errors.Is(err, errWSTransportEOF) {
 		return fmt.Errorf("%v: %w", err, io.ErrUnexpectedEOF)
+	}
+	var invalidCompression wsDeflateError
+	if errors.As(err, &invalidCompression) {
+		return fmt.Errorf("invalid WebSocket DEFLATE data: %w", invalidCompression.cause)
 	}
 	return err
 }
