@@ -1649,19 +1649,21 @@ func TestProxyConnectDialDeadline(t *testing.T) {
 	})
 }
 
-func TestEnvironmentProxyCredentials(t *testing.T) {
+func TestDefaultProxyCredentials(t *testing.T) {
 	tests := []struct {
 		userinfo *url.Userinfo
 		want     string // decoded credentials, "" for no Proxy-Authorization
+		explicit bool
 	}{
-		{nil, ""},
-		{url.User("user"), ""},
-		{url.UserPassword("user", "secret"), "user:secret"},
-		{url.UserPassword("token", ""), "token:"},
-		{url.UserPassword("", "secret"), ":secret"},
+		{nil, "", false},
+		{url.User("user"), "", false},
+		{url.UserPassword("user", "secret"), "user:secret", false},
+		{url.UserPassword("token", ""), "token:", false},
+		{url.UserPassword("", "secret"), ":secret", false},
+		{url.UserPassword("token", ""), "token:", true},
 	}
 	for _, tt := range tests {
-		t.Run(fmt.Sprintf("%v", tt.userinfo), func(t *testing.T) {
+		t.Run(fmt.Sprintf("explicit=%t/%v", tt.explicit, tt.userinfo), func(t *testing.T) {
 			// A proxy that records the CONNECT request and accepts it.
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
@@ -1681,8 +1683,16 @@ func TestEnvironmentProxyCredentials(t *testing.T) {
 				_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection established\r\n\r\n")
 			}()
 
-			proxyDial, err := newEnvironmentProxyDial(&url.URL{Scheme: "http", User: tt.userinfo, Host: ln.Addr().String()}, (&net.Dialer{}).DialContext, nil)
-			require.NoError(t, err)
+			proxyURL := &url.URL{Scheme: "http", User: tt.userinfo, Host: ln.Addr().String()}
+			var proxyDial dialContextFunc
+			if tt.explicit {
+				client := &wsClient{transport: newWSTransport()}
+				require.NoError(t, client.useProxy(proxyURL.String(), nil, nil))
+				proxyDial = client.transport.DialContext
+			} else {
+				proxyDial, err = newDefaultProxyDial(proxyURL, (&net.Dialer{}).DialContext)
+				require.NoError(t, err)
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			conn, err := proxyDial(ctx, "tcp", "opamp.example.com:80")
@@ -1698,56 +1708,6 @@ func TestEnvironmentProxyCredentials(t *testing.T) {
 			assert.Equal(t, "Basic "+base64.StdEncoding.EncodeToString([]byte(tt.want)), auth[0])
 		})
 	}
-}
-
-func TestEnvironmentHTTPSProxyUsesTLSConfig(t *testing.T) {
-	// An echo server reached through the tunnel.
-	echo, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = echo.Close() })
-	go func() {
-		for {
-			conn, err := echo.Accept()
-			if err != nil {
-				return
-			}
-			go func() {
-				defer conn.Close()
-				_, _ = io.Copy(conn, conn)
-			}()
-		}
-	}()
-	proxyServer, connected := startTLSConnectProxy(t)
-	proxyURL, err := url.Parse(proxyServer.URL)
-	require.NoError(t, err)
-	require.Equal(t, "https", proxyURL.Scheme)
-
-	dial := func(tlsConfig *tls.Config) (net.Conn, error) {
-		proxyDial, err := newEnvironmentProxyDial(proxyURL, (&net.Dialer{}).DialContext, tlsConfig)
-		require.NoError(t, err)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		return proxyDial(ctx, "tcp", echo.Addr().String())
-	}
-
-	// The proxy's certificate is not trusted by default.
-	_, err = dial(nil)
-	require.Error(t, err)
-	assert.False(t, connected.Load())
-
-	// It is trusted through the client's TLS settings.
-	certPool := x509.NewCertPool()
-	certPool.AddCert(proxyServer.Certificate())
-	conn, err := dial(&tls.Config{RootCAs: certPool})
-	require.NoError(t, err)
-	defer conn.Close()
-	assert.True(t, connected.Load())
-	_, err = conn.Write([]byte("ping"))
-	require.NoError(t, err)
-	got := make([]byte, 4)
-	_, err = io.ReadFull(conn, got)
-	require.NoError(t, err)
-	assert.Equal(t, "ping", string(got))
 }
 
 func TestExplicitHTTPSProxyUsesTLSConfig(t *testing.T) {
@@ -1767,10 +1727,21 @@ func TestExplicitHTTPSProxyUsesTLSConfig(t *testing.T) {
 	certPool := x509.NewCertPool()
 	certPool.AddCert(proxyServer.Certificate())
 	client := &wsClient{transport: newWSTransport()}
-	require.NoError(t, client.useProxy(proxyServer.URL, nil, &tls.Config{RootCAs: certPool}))
-
+	headers := http.Header{"X-Proxy-Header": {"value"}}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	proxyURL, err := url.Parse(proxyServer.URL)
+	require.NoError(t, err)
+
+	require.NoError(t, client.useProxy(proxyServer.URL, headers, &tls.Config{RootCAs: certPool}))
+	_, err = client.transport.DialContext(ctx, "tcp", echo.Addr().String())
+	require.ErrorContains(t, err, "ServerName")
+	assert.False(t, connected.Load())
+
+	require.NoError(t, client.useProxy(proxyServer.URL, headers, &tls.Config{
+		RootCAs:    certPool,
+		ServerName: proxyURL.Hostname(),
+	}))
 	conn, err := client.transport.DialContext(ctx, "tcp", echo.Addr().String())
 	require.NoError(t, err)
 	defer conn.Close()
