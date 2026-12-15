@@ -32,6 +32,11 @@ mixed agents from different vendors.
 
 This repository is work-in-progress of an OpAMP implementation in Go.
 
+After upgrading from a release that uses Gorilla WebSocket, check
+`MaxMessageSize` if you exchange compressed messages. The WebSocket receive
+limit now applies to the complete message after decompression, including the
+OpAMP header. The default limit is 64 MiB on both the client and server.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).
