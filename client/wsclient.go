@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"sync"
@@ -46,10 +47,11 @@ type wsClient struct {
 
 	// HTTP transport and options used to dial the WebSocket, and the
 	// resulting connection.
-	transport   *http.Transport
-	dialOptions websocket.DialOptions
-	conn        *websocket.Conn
-	connMutex   sync.RWMutex
+	transport     *http.Transport
+	dialOptions   websocket.DialOptions
+	conn          *websocket.Conn
+	connTransport net.Conn
+	connMutex     sync.RWMutex
 
 	// proxyFromEnvironment selects the proxy when ProxyURL is not set.
 	// This field is currently only modified during testing.
@@ -330,6 +332,27 @@ func (c *wsClient) tryConnectOnce(ctx context.Context) (retryAfter sharedinterna
 	defer cancelDial()
 	dialCtx = context.WithValue(dialCtx, dialTargetKey{}, handshakeURL(c.url))
 	dialCtx = context.WithValue(dialCtx, dialAttemptKey{}, dialCtx)
+
+	// Capture the socket used by the upgrade so we can interrupt WebSocket
+	// I/O if the peer stalls during the closing handshake.
+	var socketMu sync.Mutex
+	var socket net.Conn
+	dialCtx = httptrace.WithClientTrace(dialCtx, &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			// A forced close must not wait to send a TLS close notification.
+			raw := info.Conn
+			for {
+				tlsConn, ok := raw.(*tls.Conn)
+				if !ok {
+					break
+				}
+				raw = tlsConn.NetConn()
+			}
+			socketMu.Lock()
+			socket = raw
+			socketMu.Unlock()
+		},
+	})
 	conn, resp, err := websocket.Dial(dialCtx, c.url.String(), &dialOptions)
 	if err != nil {
 		if !c.common.IsStopping() {
@@ -354,6 +377,9 @@ func (c *wsClient) tryConnectOnce(ctx context.Context) (retryAfter sharedinterna
 	conn.SetReadLimit(sharedinternal.WSReadLimit(c.maxMessageSize))
 	c.connMutex.Lock()
 	c.conn = conn
+	socketMu.Lock()
+	c.connTransport = socket
+	socketMu.Unlock()
 	c.connMutex.Unlock()
 	c.common.Callbacks.OnConnect(ctx)
 
@@ -499,6 +525,29 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 	senderCtx, stopSender := context.WithCancel(ctx)
 	defer stopSender()
 
+	// Use a single grace period for pending writes and the closing handshake.
+	// Close the underlying socket at its deadline: CloseNow waits if Close
+	// is already in progress, and that Close may be blocked discarding a frame.
+	socket := c.connTransport
+	shutdownDone := make(chan struct{})
+	shutdownTimedOut := make(chan struct{})
+	stopShutdownWatch := context.AfterFunc(senderCtx, func() {
+		timer := time.NewTimer(c.connShutdownTimeout)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			if socket != nil {
+				_ = socket.Close()
+			}
+			close(shutdownTimedOut)
+		case <-shutdownDone:
+		}
+	})
+	defer func() {
+		stopShutdownWatch()
+		close(shutdownDone)
+	}()
+
 	// Connected successfully. Start the sender. This will also send the first
 	// message.
 	if err := c.sender.Start(senderCtx, c.conn); err != nil {
@@ -512,7 +561,7 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 	defer func() {
 		select {
 		case <-c.sender.IsClosed():
-		case <-time.After(c.connShutdownTimeout):
+		case <-shutdownTimedOut:
 		}
 	}()
 
@@ -545,6 +594,7 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 
 	select {
 	case <-c.sender.IsStopped():
+		stopSender()
 		// sender will send close message to initiate the close handshake
 		if err := c.sender.StoppingErr(); err != nil {
 			c.common.Logger.Debugf(ctx, "Error stopping the sender: %v", err)
@@ -564,7 +614,7 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 		select {
 		case <-r.IsStopped():
 			c.common.Logger.Debugf(ctx, "Receiver stopped.")
-		case <-time.After(c.connShutdownTimeout):
+		case <-shutdownTimedOut:
 			c.common.Logger.Debugf(ctx, "Timeout waiting for receiver to stop.")
 			stopReceiver()
 			<-r.IsStopped()

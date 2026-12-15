@@ -58,7 +58,9 @@ func NewSender(logger types.Logger) *WSSender {
 // earlier. To stop the WSSender cancel the ctx.
 func (s *WSSender) Start(ctx context.Context, conn *websocket.Conn) error {
 	s.conn = conn
-	err := s.sendNextMessage(context.WithoutCancel(ctx))
+	if err := s.sendNextMessage(context.WithoutCancel(ctx)); err != nil {
+		return err
+	}
 
 	// Run the sender in the background.
 	s.stopped = make(chan struct{})
@@ -66,7 +68,7 @@ func (s *WSSender) Start(ctx context.Context, conn *websocket.Conn) error {
 	s.err = nil
 	go s.run(ctx)
 
-	return err
+	return nil
 }
 
 // IsStopped returns a channel that's closed when the sender is stopped.
@@ -177,8 +179,7 @@ out:
 
 // startClosingHandshake sends a close message to the Server in the
 // background. The WebSocket library then waits for the Server's close
-// message, which the receiver reads; the caller bounds that wait by cancelling
-// the receiver, which closes the connection.
+// message. The caller bounds that wait by closing the transport on timeout.
 func (s *WSSender) startClosingHandshake(ctx context.Context) {
 	// Capture the fields: after connShutdownTimeout, the next connection may
 	// Start the sender again before this goroutine runs.
