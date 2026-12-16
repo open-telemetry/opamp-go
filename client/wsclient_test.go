@@ -175,7 +175,7 @@ func TestWSClientResponseMessageSizeLimit(t *testing.T) {
 	u.Scheme = "ws"
 
 	client := NewWebSocket(nil)
-	client.dialOptions = websocket.DialOptions{}
+	client.dialOptions = wsDialOptions{}
 	client.url = u
 	client.getHeader = func() http.Header { return nil }
 	client.maxMessageSize = 1

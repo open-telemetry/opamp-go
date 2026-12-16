@@ -48,7 +48,7 @@ type wsClient struct {
 	// HTTP transport and options used to dial the WebSocket, and the
 	// resulting connection.
 	transport        *http.Transport
-	dialOptions      websocket.DialOptions
+	dialOptions      wsDialOptions
 	conn             *websocket.Conn
 	connTransport    net.Conn
 	sendClose        func() error
@@ -147,7 +147,7 @@ func (c *wsClient) Start(ctx context.Context, settings types.StartSettings) erro
 	}
 	c.transport.DialContext = dialWithTimeout(c.transport.DialContext, defaultHandshakeTimeout)
 
-	c.dialOptions = websocket.DialOptions{
+	c.dialOptions = wsDialOptions{
 		HTTPClient: &http.Client{
 			Transport: wsOpeningTransport{c.transport},
 			// Handle redirects in tryConnectOnce so CheckRedirect is consulted
@@ -368,7 +368,7 @@ func (c *wsClient) tryConnectOnce(ctx context.Context) (retryAfter sharedinterna
 		opening.close()
 		close(openingClosed)
 	})
-	conn, resp, err := websocket.Dial(dialCtx, c.url.String(), &dialOptions)
+	conn, resp, err := dialWebSocket(dialCtx, c.url.String(), &dialOptions)
 	if !stopOpeningWatch() {
 		<-openingClosed
 	}
