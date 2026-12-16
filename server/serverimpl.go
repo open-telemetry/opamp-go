@@ -240,9 +240,12 @@ func (s *server) closeWSConnections(ctx context.Context) error {
 	wg := s.wsConnsWg
 	s.wsConnsMu.Unlock()
 
-	// Close outside the lock: a TLS close can block on a slow peer.
+	// Close outside the lock and concurrently: each close frame write can
+	// block for up to wsCloseFrameTimeout on a slow peer, so a serial loop
+	// would delay Stop past ctx. Closes still pending when ctx expires
+	// finish in the background within wsCloseFrameTimeout.
 	for _, conn := range conns {
-		closeWSConnection(conn)
+		go closeWSConnection(conn)
 	}
 
 	// If ctx expires first, this goroutine exits once the handlers return.

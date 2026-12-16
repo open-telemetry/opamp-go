@@ -177,6 +177,57 @@ func TestServerStopClosesWebSocketConnectionsWhenContextDone(t *testing.T) {
 	eventually(t, func() bool { return closed.Load() })
 }
 
+func TestServerStopWithCanceledContextDoesNotWaitForBlockedWrites(t *testing.T) {
+	const numConns = 3
+	var connected, sends atomic.Int64
+	var senders sync.WaitGroup
+	payload := &protobufs.ServerToAgent{ErrorResponse: &protobufs.ServerErrorResponse{
+		ErrorMessage: strings.Repeat("x", 1<<20),
+	}}
+	callbacks := types.Callbacks{
+		OnConnecting: func(request *http.Request) types.ConnectionResponse {
+			return types.ConnectionResponse{Accept: true, ConnectionCallbacks: types.ConnectionCallbacks{
+				OnConnected: func(ctx context.Context, conn types.Connection) {
+					connected.Add(1)
+					// The client never reads, so Send blocks once the socket
+					// buffers are full and holds the write lock the close
+					// frame needs.
+					senders.Add(1)
+					go func() {
+						defer senders.Done()
+						for conn.Send(context.Background(), payload) == nil {
+							sends.Add(1)
+						}
+					}()
+				},
+			}}
+		},
+	}
+	settings := &StartSettings{Settings: Settings{Callbacks: callbacks}}
+	srv := startServer(t, settings)
+
+	for range numConns {
+		conn, _, err := dialClient(settings)
+		require.NoError(t, err)
+		defer conn.Close()
+	}
+	eventually(t, func() bool { return connected.Load() == numConns })
+	// Wait until every sender is blocked.
+	eventually(t, func() bool {
+		n := sends.Load()
+		time.Sleep(300 * time.Millisecond)
+		return sends.Load() == n
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	assert.ErrorIs(t, srv.Stop(ctx), context.Canceled)
+	assert.Less(t, time.Since(start), wsCloseFrameTimeout)
+
+	senders.Wait()
+}
+
 func TestServerAddrWithNonZeroPort(t *testing.T) {
 	srv := New(&sharedinternal.NopLogger{})
 	require.NotNil(t, srv)
