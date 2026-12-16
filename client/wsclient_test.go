@@ -1505,8 +1505,8 @@ func TestWSClientUsesEnvironmentProxyThroughConnect(t *testing.T) {
 			var proxiedURL atomic.Pointer[url.URL]
 			client.proxyFromEnvironment = func(req *http.Request) (*url.URL, error) {
 				proxiedURL.Store(req.URL)
-				if !useProxy {
-					return nil, nil // e.g. excluded by NO_PROXY
+				if !useProxy && req.URL.Host == srv.Endpoint {
+					return nil, nil // e.g. NO_PROXY matches the host and port.
 				}
 				return proxyURL, nil
 			}

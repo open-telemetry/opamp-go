@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"sync"
@@ -125,8 +124,12 @@ func (c *wsClient) Start(ctx context.Context, settings types.StartSettings) erro
 
 	if settings.TLSConfig != nil {
 		c.url.Scheme = "wss"
+		// NewClientConn opens before seeing the upgrade request. Match the
+		// HTTP/1-only handshake used by Transport.RoundTrip with Coder.
+		tlsConfig := settings.TLSConfig.Clone()
+		tlsConfig.NextProtos = nil
+		c.transport.TLSClientConfig = tlsConfig
 	}
-	c.transport.TLSClientConfig = settings.TLSConfig
 
 	// Allow the caller to override how the underlying network connection is
 	// established, e.g. to dial a Unix domain socket. PrepareStart rejects
@@ -142,7 +145,7 @@ func (c *wsClient) Start(ctx context.Context, settings types.StartSettings) erro
 
 	c.dialOptions = websocket.DialOptions{
 		HTTPClient: &http.Client{
-			Transport: c.transport,
+			Transport: wsOpeningTransport{c.transport},
 			// Handle redirects in tryConnectOnce so CheckRedirect is consulted
 			// and the new location is used for subsequent connection attempts.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -354,29 +357,23 @@ func (c *wsClient) tryConnectOnce(ctx context.Context) (retryAfter sharedinterna
 	dialCtx, cancelDial := context.WithTimeout(ctx, defaultHandshakeTimeout)
 	defer cancelDial()
 	dialCtx = context.WithValue(dialCtx, dialTargetKey{}, handshakeURL(c.url))
-	dialCtx = context.WithValue(dialCtx, dialAttemptKey{}, dialCtx)
-
-	// Capture the socket used by the upgrade so we can interrupt WebSocket
-	// I/O if the peer stalls during the closing handshake.
-	var socketMu sync.Mutex
-	var socket net.Conn
-	dialCtx = httptrace.WithClientTrace(dialCtx, &httptrace.ClientTrace{
-		GotConn: func(info httptrace.GotConnInfo) {
-			// A forced close must not wait to send a TLS close notification.
-			raw := info.Conn
-			for {
-				tlsConn, ok := raw.(*tls.Conn)
-				if !ok {
-					break
-				}
-				raw = tlsConn.NetConn()
-			}
-			socketMu.Lock()
-			socket = raw
-			socketMu.Unlock()
-		},
+	opening := &wsOpeningAttempt{}
+	dialCtx = context.WithValue(dialCtx, wsOpeningAttemptKey{}, opening)
+	openingClosed := make(chan struct{})
+	stopOpeningWatch := context.AfterFunc(dialCtx, func() {
+		opening.close()
+		close(openingClosed)
 	})
 	conn, resp, err := websocket.Dial(dialCtx, c.url.String(), &dialOptions)
+	if !stopOpeningWatch() {
+		<-openingClosed
+	}
+	if ctxErr := dialCtx.Err(); ctxErr != nil {
+		if conn != nil {
+			_ = conn.CloseNow()
+		}
+		err = ctxErr
+	}
 	if err != nil {
 		if !c.common.IsStopping() {
 			c.common.Callbacks.OnConnectFailed(ctx, err)
@@ -402,9 +399,7 @@ func (c *wsClient) tryConnectOnce(ctx context.Context) (retryAfter sharedinterna
 	c.conn = conn
 	c.sendClose = sendClose
 	c.checkCompression = checkCompression
-	socketMu.Lock()
-	c.connTransport = socket
-	socketMu.Unlock()
+	c.connTransport = opening.socket
 	c.connMutex.Unlock()
 	c.common.Callbacks.OnConnect(ctx)
 
@@ -729,24 +724,26 @@ func newWSTransport() *http.Transport {
 // dialWithTimeout returns a dial function that calls dial, or a default
 // net.Dialer if dial is nil, with a context that times out after timeout.
 //
-// http.Transport preserves request values but detaches cancellation from its
-// dial context. Recover the attempt context so a caller's dial hook stops
-// when the opening handshake is canceled.
+// Register the socket for the opening handshake and its closing watchdog.
 func dialWithTimeout(dial func(ctx context.Context, network, addr string) (net.Conn, error), timeout time.Duration) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	if dial == nil {
 		dial = (&net.Dialer{}).DialContext
 	}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if attempt, ok := ctx.Value(dialAttemptKey{}).(context.Context); ok {
-			ctx = attempt
-		}
 		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		return dial(ctx, network, addr)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		conn, err := dial(ctx, network, addr)
+		if err == nil && conn != nil {
+			if err := recordWSOpeningSocket(ctx, conn); err != nil {
+				return nil, err
+			}
+		}
+		return conn, err
 	}
 }
-
-type dialAttemptKey struct{}
 
 // dialTargetKey is the context key under which tryConnectOnce passes the URL
 // of the opening handshake, as returned by handshakeURL, to the transport's
@@ -796,6 +793,9 @@ func newProxyConnectDial(proxyURL *url.URL, forward dialContextFunc, opts ...dia
 	withDeadline := dialContextFunc(func(ctx context.Context, network, addr string) (net.Conn, error) {
 		conn, err := forward(ctx, network, addr)
 		if err != nil {
+			return nil, err
+		}
+		if err := recordWSOpeningSocket(ctx, conn); err != nil {
 			return nil, err
 		}
 		if deadline, ok := ctx.Deadline(); ok {
@@ -862,6 +862,13 @@ func newDefaultProxyDial(proxyURL *url.URL, forward dialContextFunc) (dialContex
 func (c *wsClient) useEnvironmentProxy() {
 	proxyFunc := c.proxyFromEnvironment
 	c.transport.Proxy = func(req *http.Request) (*url.URL, error) {
+		if target, ok := req.Context().Value(dialTargetKey{}).(*url.URL); ok {
+			// NewClientConn supplies a synthetic request without the target
+			// port. Proxy selection must honor the original URL and NO_PROXY.
+			proxyRequest := *req
+			proxyRequest.URL = target
+			req = &proxyRequest
+		}
 		proxyURL, err := proxyFunc(req)
 		if err != nil || proxyURL == nil || isConnectProxy(proxyURL) {
 			// A CONNECT proxy is used by DialContext instead.
