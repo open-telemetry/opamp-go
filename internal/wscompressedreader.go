@@ -13,6 +13,8 @@ import (
 // that runs synchronously, including when the decoded limit is disabled.
 const wsDeflateInlineLimit = 8 << 10
 
+var errWSIncompleteMessage = errors.New("WebSocket message ended before the final frame was read")
+
 // wsCompressedReader verifies negotiated no-context-takeover DEFLATE streams.
 // Coder can treat an unexpected EOF from the inflater as a completed message.
 // OpAMP checks the recorded result before delivering each message. Frame bytes
@@ -25,17 +27,19 @@ type wsCompressedReader struct {
 	maxMessageSize int64
 	clientFrames   bool
 
-	header         [14]byte
-	headerLen      int
-	payloadLeft    uint64
-	mask           [4]byte
-	maskOffset     int
-	frameData      bool
-	frameFinal     bool
-	check          *wsDeflateCheck
-	message        uint64
-	invalidMessage uint64
-	validationErr  error
+	header              [14]byte
+	headerLen           int
+	payloadLeft         uint64
+	mask                [4]byte
+	maskOffset          int
+	frameData           bool
+	frameFinal          bool
+	check               *wsDeflateCheck
+	message             uint64
+	lastCompleteMessage uint64
+	validationStopped   bool
+	invalidMessage      uint64
+	validationErr       error
 }
 
 func newWSCompressedReader(wire io.Reader, header http.Header, clientFrames bool, maxMessageSize int64) *wsCompressedReader {
@@ -75,7 +79,7 @@ func (r *wsCompressedReader) Read(p []byte) (int, error) {
 }
 
 func (r *wsCompressedReader) validateFrames(p []byte) (int, error) {
-	for pos := 0; pos < len(p); {
+	for pos := 0; pos < len(p) && !r.validationStopped; {
 		if r.payloadLeft == 0 {
 			n, ready := r.readHeader(p[pos:])
 			pos += n
@@ -85,6 +89,9 @@ func (r *wsCompressedReader) validateFrames(p []byte) (int, error) {
 			compressed, err := r.startFrame()
 			if err != nil {
 				return pos - 1, err
+			}
+			if r.validationStopped {
+				break
 			}
 			if compressed {
 				if r.frameFinal && r.payloadLeft <= min(uint64(len(p)-pos), wsDeflateInlineLimit) {
@@ -98,6 +105,7 @@ func (r *wsCompressedReader) validateFrames(p []byte) (int, error) {
 					if err != nil {
 						return pos, r.invalidDeflate(err)
 					}
+					r.lastCompleteMessage = r.message
 					continue
 				}
 				r.check = newWSDeflateCheck(r.ctx, r.maxMessageSize)
@@ -110,12 +118,15 @@ func (r *wsCompressedReader) validateFrames(p []byte) (int, error) {
 		}
 		pos += n
 		r.payloadLeft -= uint64(n)
-		if r.payloadLeft == 0 && r.frameData && r.frameFinal && r.check != nil {
-			err := r.check.finish()
-			r.check = nil
-			if err != nil {
-				return pos, r.invalidDeflate(err)
+		if r.payloadLeft == 0 && r.frameData && r.frameFinal {
+			if r.check != nil {
+				err := r.check.finish()
+				r.check = nil
+				if err != nil {
+					return pos, r.invalidDeflate(err)
+				}
 			}
+			r.lastCompleteMessage = r.message
 		}
 	}
 	return len(p), nil
@@ -131,6 +142,9 @@ func (r *wsCompressedReader) invalidDeflate(err error) error {
 func (r *wsCompressedReader) checkMessage(message uint64) error {
 	if r.invalidMessage != 0 && message == r.invalidMessage {
 		return r.validationErr
+	}
+	if message > r.lastCompleteMessage {
+		return errWSIncompleteMessage
 	}
 	return nil
 }
@@ -182,17 +196,33 @@ func (r *wsCompressedReader) startFrame() (compressed bool, err error) {
 	opcode := r.header[0] & 0x0f
 	r.frameData = opcode == 0 || opcode == 1 || opcode == 2
 	r.frameFinal = r.header[0]&0x80 != 0
+	if r.check != nil && !r.canContinueMessage(opcode) {
+		// Coder handles close and framing errors. Bytes read ahead beyond an
+		// interruption must never mark the unfinished message as complete.
+		r.check.abort()
+		r.check = nil
+		r.validationStopped = true
+		return false, nil
+	}
 	if opcode == 1 || opcode == 2 {
 		r.message++
-		// A data frame starting before the previous message finished is
-		// rejected by Coder. Stop validating the interrupted message.
-		if r.check != nil {
-			r.check.abort()
-			r.check = nil
-		}
 		return r.header[0]&0x40 != 0, nil
 	}
 	return false, nil
+}
+
+func (r *wsCompressedReader) canContinueMessage(opcode byte) bool {
+	if r.header[0]&0x70 != 0 {
+		return false
+	}
+	switch opcode {
+	case 0: // Continuation.
+		return true
+	case 9, 10: // Ping and pong can be interleaved with data frames.
+		return r.frameFinal && r.payloadLeft <= 125
+	default:
+		return false
+	}
 }
 
 func (r *wsCompressedReader) checkPayload(p []byte) {
