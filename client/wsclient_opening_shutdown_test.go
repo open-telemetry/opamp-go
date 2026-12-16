@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -196,27 +197,55 @@ func TestWSClientOpeningTLSUsesHTTP1(t *testing.T) {
 		}
 	}))
 	server.EnableHTTP2 = true
+	server.TLS = &tls.Config{NextProtos: []string{"h2", "http/1.1"}}
 	server.StartTLS()
 	t.Cleanup(server.Close)
-	cfg := server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
-	cfg.NextProtos = []string{"h2"}
-	connected := make(chan struct{}, 1)
-	client := NewWebSocket(nil)
-	startClient(t, types.StartSettings{
-		OpAMPServerURL: server.URL,
-		TLSConfig:      cfg,
-		Callbacks: types.Callbacks{
-			OnConnect: func(context.Context) {
+
+	for _, tt := range []struct {
+		name       string
+		protocols  []string
+		negotiated string
+	}{
+		{name: "HTTP2 only", protocols: []string{"h2"}},
+		{name: "HTTP1 only", protocols: []string{"http/1.1"}, negotiated: "http/1.1"},
+		{name: "HTTP2 and HTTP1", protocols: []string{"h2", "http/1.1"}, negotiated: "http/1.1"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+			cfg.NextProtos = slices.Clone(tt.protocols)
+			negotiated := make(chan string, 1)
+			cfg.VerifyConnection = func(state tls.ConnectionState) error {
 				select {
-				case connected <- struct{}{}:
+				case negotiated <- state.NegotiatedProtocol:
 				default:
 				}
-			},
-		},
-	}, client)
-	defer stopWSOpeningTestClient(t, client)
-	waitForWSOpeningTestEvent(t, connected)
-	require.Equal(t, []string{"h2"}, cfg.NextProtos)
+				return nil
+			}
+			connected := make(chan struct{}, 1)
+			client := NewWebSocket(nil)
+			startClient(t, types.StartSettings{
+				OpAMPServerURL: server.URL,
+				TLSConfig:      cfg,
+				Callbacks: types.Callbacks{
+					OnConnect: func(context.Context) {
+						select {
+						case connected <- struct{}{}:
+						default:
+						}
+					},
+				},
+			}, client)
+			defer stopWSOpeningTestClient(t, client)
+			waitForWSOpeningTestEvent(t, connected)
+			select {
+			case got := <-negotiated:
+				require.Equal(t, tt.negotiated, got)
+			default:
+				t.Fatal("the TLS verifier did not run")
+			}
+			require.Equal(t, tt.protocols, cfg.NextProtos)
+		})
+	}
 }
 
 func waitForWSOpeningTestEvent(t *testing.T, event <-chan struct{}) {

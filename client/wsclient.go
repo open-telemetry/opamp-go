@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -124,10 +125,13 @@ func (c *wsClient) Start(ctx context.Context, settings types.StartSettings) erro
 
 	if settings.TLSConfig != nil {
 		c.url.Scheme = "wss"
-		// NewClientConn opens before seeing the upgrade request. Match the
-		// HTTP/1-only handshake used by Transport.RoundTrip with Coder.
+		// The WebSocket upgrade uses HTTP/1.1. Preserve that ALPN offer
+		// when the caller configured it.
 		tlsConfig := settings.TLSConfig.Clone()
 		tlsConfig.NextProtos = nil
+		if slices.Contains(settings.TLSConfig.NextProtos, "http/1.1") {
+			tlsConfig.NextProtos = []string{"http/1.1"}
+		}
 		c.transport.TLSClientConfig = tlsConfig
 	}
 
