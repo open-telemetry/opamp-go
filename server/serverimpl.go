@@ -258,7 +258,9 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 			s.logger.Debugf(reqCtx, "WebSocketPongTimeout %v is below 2 * WebSocketPingInterval, using %v",
 				s.settings.WebSocketPongTimeout, timeout)
 		}
-		stop := startWSKeepalive(wsConn, interval, timeout)
+		stop := startWSKeepalive(wsConn, interval, timeout, func(err error) {
+			s.logger.Errorf(context.Background(), "Cannot send a WebSocket ping, closing the connection: %v", err)
+		})
 		defer stop()
 		extendReadDeadline = func() { _ = wsConn.SetReadDeadline(time.Now().Add(timeout)) }
 	}
@@ -288,11 +290,12 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 		msgContext := context.Background() // reqContext is cancelled when the ServerHTTP method is returned, for WebSockets connections this happens before this loop even starts.
 		request := protobufs.AgentToServer{}
 
+		// Refresh the deadline right before reading, so time spent processing the
+		// previous message doesn't count against the peer.
+		extendReadDeadline()
+
 		// Block until the next message can be read.
 		mt, msgBytes, err := wsConn.ReadMessage()
-		if err == nil {
-			extendReadDeadline()
-		}
 		isBreak, err := func() (bool, error) {
 			if err != nil {
 				if !websocket.IsUnexpectedCloseError(err, websocket.CloseNormalClosure) {
@@ -384,8 +387,10 @@ func wsKeepaliveTimeout(interval, timeout time.Duration) (time.Duration, bool) {
 // startWSKeepalive makes the connection detect dead peers. It sends a ping every
 // interval and requires some traffic (a message, ping or pong) from the peer within
 // timeout, otherwise reads fail with a timeout and the connection is closed by the
-// caller. The returned func stops the ping loop.
-func startWSKeepalive(wsConn *websocket.Conn, interval, timeout time.Duration) func() {
+// caller. If a ping can't be written, onPingError is called and the connection is
+// closed, which also unblocks a Send that is stuck writing to the peer. The returned
+// func stops the ping loop.
+func startWSKeepalive(wsConn *websocket.Conn, interval, timeout time.Duration, onPingError func(error)) func() {
 	extend := func() { _ = wsConn.SetReadDeadline(time.Now().Add(timeout)) }
 	extend()
 	wsConn.SetPongHandler(func(string) error {
@@ -416,6 +421,12 @@ func startWSKeepalive(wsConn *websocket.Conn, interval, timeout time.Duration) f
 				return
 			case <-ticker.C:
 				if err := wsConn.WriteControl(websocket.PingMessage, nil, time.Now().Add(timeout)); err != nil {
+					// ErrCloseSent and net.ErrClosed mean the connection is already
+					// being shut down, which isn't worth reporting.
+					if !errors.Is(err, websocket.ErrCloseSent) && !errors.Is(err, net.ErrClosed) {
+						onPingError(err)
+					}
+					_ = wsConn.Close()
 					return
 				}
 			}

@@ -1792,6 +1792,62 @@ func TestServerWebSocketClosesUnresponsiveConnection(t *testing.T) {
 	eventually(t, func() bool { return atomic.LoadInt32(&closed) == 1 })
 }
 
+// TestServerWebSocketSlowOnMessageKeepsConnection checks that time spent in
+// OnMessage doesn't count against the agent's read deadline: the agent answers
+// every ping, so the connection must survive an OnMessage that takes longer than
+// the pong timeout.
+func TestServerWebSocketSlowOnMessageKeepsConnection(t *testing.T) {
+	closed := int32(0)
+	callback := types.Callbacks{
+		OnConnecting: func(request *http.Request) types.ConnectionResponse {
+			return types.ConnectionResponse{Accept: true, ConnectionCallbacks: types.ConnectionCallbacks{
+				OnMessage: func(ctx context.Context, conn types.Connection, message *protobufs.AgentToServer) *protobufs.ServerToAgent {
+					time.Sleep(300 * time.Millisecond)
+					return &protobufs.ServerToAgent{InstanceUid: message.InstanceUid}
+				},
+				OnConnectionClose: func(conn types.Connection) {
+					atomic.StoreInt32(&closed, 1)
+				},
+			}}
+		},
+	}
+	settings := &StartSettings{Settings: Settings{
+		Callbacks:             callback,
+		WebSocketPingInterval: 20 * time.Millisecond,
+		WebSocketPongTimeout:  100 * time.Millisecond,
+	}}
+	srv := startServer(t, settings)
+	defer srv.Stop(context.Background())
+
+	conn, _, err := dialClient(settings)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	// Keep reading so the client answers pings while the server is busy.
+	responses := make(chan []byte, 2)
+	go func() {
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			responses <- data
+		}
+	}()
+
+	msg, err := proto.Marshal(&protobufs.AgentToServer{InstanceUid: testInstanceUid})
+	require.NoError(t, err)
+	for i := 0; i < 2; i++ {
+		require.NoError(t, conn.WriteMessage(websocket.BinaryMessage, msg))
+		select {
+		case <-responses:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no response to message %d", i+1)
+		}
+	}
+	assert.EqualValues(t, 0, atomic.LoadInt32(&closed))
+}
+
 func TestServerWebSocketNoPingsByDefault(t *testing.T) {
 	callback := types.Callbacks{
 		OnConnecting: func(request *http.Request) types.ConnectionResponse {
