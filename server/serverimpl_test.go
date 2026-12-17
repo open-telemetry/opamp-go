@@ -38,7 +38,7 @@ func startServerWithLogger(t *testing.T, settings *StartSettings, logger clientt
 	srv := New(logger)
 	require.NotNil(t, srv)
 	if settings.ListenEndpoint == "" {
-		// Find an avaiable port to listen on.
+		// Find an available port to listen on.
 		settings.ListenEndpoint = testhelpers.GetAvailableLocalAddress()
 	}
 	if settings.ListenPath == "" {
@@ -283,7 +283,7 @@ func TestDisconnectClientWSConnection(t *testing.T) {
 	assert.True(t, atomic.LoadInt32(&connectionCloseCalled) == 0)
 
 	// Close connection from client side
-	clientConn := newWSConnection(conn, sharedinternal.DefaultMaxMessageSize)
+	clientConn := newWSConnection(conn, sharedinternal.DefaultMaxMessageSize, false)
 	err = clientConn.Disconnect()
 	assert.NoError(t, err)
 

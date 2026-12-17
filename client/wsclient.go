@@ -60,7 +60,7 @@ type wsClient struct {
 	connShutdownTimeout time.Duration
 
 	// responseChain is used for the "via" argument in CheckRedirect.
-	// It is appended to with every redirect followed, and zeroed on a succesful
+	// It is appended to with every redirect followed, and zeroed on a successful
 	// connection. responseChain should only be referred to by the goroutine that
 	// runs tryConnectOnce and its synchronous callees.
 	responseChain []*http.Response
@@ -320,26 +320,26 @@ func (c *wsClient) tryConnectOnce(ctx context.Context) (retryAfter sharedinterna
 	return sharedinternal.OptionalDuration{Defined: false}, nil
 }
 
+// newBackoffPolicy returns a fresh policy for a retry sequence.
 func (c *wsClient) newBackoffPolicy() types.BackoffPolicy {
 	if c.backoffPolicy != nil {
 		return c.backoffPolicy()
 	}
-	return backoff.NewExponentialBackOff(backoff.WithMaxElapsedTime(0))
+	b := backoff.NewExponentialBackOff()
+	b.MaxElapsedTime = 0
+	return b
 }
 
-// Continuously try until connected. Will return nil when successfully
-// connected. Will return error if it is cancelled via context.
-func (c *wsClient) ensureConnected(ctx context.Context, initialDelay time.Duration) error {
-	bpolicy := c.newBackoffPolicy()
-	interval := initialDelay
+// ensureConnected retries until connected, waiting delay first and bpolicy's
+// intervals between failures. On success it returns the next interval it
+// already drew from bpolicy. If the policy runs out, it still waits the
+// interval already scheduled, then returns an error; it also returns an error
+// if ctx is cancelled.
+func (c *wsClient) ensureConnected(ctx context.Context, bpolicy types.BackoffPolicy, delay time.Duration) (time.Duration, error) {
+	interval := delay
 
 	for {
 		next := bpolicy.NextBackOff()
-		if next < 0 {
-			err := errors.New("invalid backoff policy time")
-			c.lastInternalErr.Store(&err)
-			return err
-		}
 		timer := time.NewTimer(interval)
 		interval = next
 
@@ -347,13 +347,19 @@ func (c *wsClient) ensureConnected(ctx context.Context, initialDelay time.Durati
 		case <-timer.C:
 			{
 				if err := ctx.Err(); err != nil {
-					return err
+					return 0, err
+				}
+				if next < 0 {
+					// Honor the scheduled delay before ending the sequence.
+					err := errors.New("invalid backoff policy time")
+					c.lastInternalErr.Store(&err)
+					return 0, err
 				}
 				if retryAfter, err := c.tryConnectOnce(ctx); err != nil {
 					c.lastInternalErr.Store(&err)
 					if errors.Is(err, context.Canceled) {
 						c.common.Logger.Debugf(ctx, "Client is stopped, will not try anymore.")
-						return err
+						return 0, err
 					} else {
 						c.common.Logger.Errorf(ctx, "Connection failed (%v), will retry.", err)
 					}
@@ -369,13 +375,13 @@ func (c *wsClient) ensureConnected(ctx context.Context, initialDelay time.Durati
 					continue
 				}
 				// Connected successfully.
-				return nil
+				return interval, nil
 			}
 
 		case <-ctx.Done():
 			c.common.Logger.Debugf(ctx, "Client is stopped, will not try anymore.")
 			timer.Stop()
-			return ctx.Err()
+			return 0, ctx.Err()
 		}
 	}
 }
@@ -392,17 +398,21 @@ func (c *wsClient) ensureConnected(ctx context.Context, initialDelay time.Durati
 // When Stop() is called (ctx is cancelled, isStopping is set), wsClient will shutdown gracefully:
 //  1. sender will be cancelled by the ctx, send the close message to server and return the error via sender.Err().
 //  2. runOneCycle will handle that error and wait for the close message from server until timeout.
-func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, initialDelay time.Duration) *internal.Throttle {
-	if err := c.ensureConnected(ctx, initialDelay); err != nil {
-		// Can't connect, so can't move forward. This currently happens when we
-		// are being stopped.
-		return nil
+//
+// The returned cycleResult says how the cycle ended, for reconnect backoff.
+func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpolicy types.BackoffPolicy, delay time.Duration) (res cycleResult) {
+	next, err := c.ensureConnected(ctx, bpolicy, delay)
+	if err != nil {
+		// Can't connect, so can't move forward: we are being stopped, or the
+		// backoff policy ran out.
+		return
 	}
+	res.nextDelay = next
 	// Close the underlying connection.
 	defer c.conn.Close()
 
 	if c.common.IsStopping() {
-		return nil
+		return
 	}
 
 	if sendFirstMessage {
@@ -410,7 +420,7 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, initi
 		err := c.common.PrepareFirstMessage(ctx)
 		if err != nil {
 			c.common.Logger.Errorf(ctx, "cannot prepare the first message:%v", err)
-			return nil
+			return
 		}
 	} else {
 		// Send the next message even if it is empty
@@ -426,10 +436,12 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, initi
 	if err := c.sender.Start(senderCtx, c.conn); err != nil {
 		c.common.Logger.Errorf(senderCtx, "Failed to send message after connection: %v", err)
 		// We could not send the report, the only thing we can do is start over.
-		return nil
+		res.connectionFailed = c.common.PayloadTrustEnabled()
+		return
 	}
 
 	// First status report sent. Now loop to receive and process messages.
+	payloadVerifier, tofuEnroller := c.common.PayloadTrust()
 	r := internal.NewWSReceiver(
 		c.common.Logger,
 		c.common.Callbacks,
@@ -439,6 +451,9 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, initi
 		c.common.PackagesStateProvider,
 		&c.common.PackageSyncMutex,
 		c.common.DownloadReporterInterval,
+		payloadVerifier,
+		c.url.String(),
+		tofuEnroller,
 	)
 
 	// When the wsclient is closed, the context passed to runOneCycle will be canceled.
@@ -457,8 +472,14 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, initi
 		if err := c.sender.StoppingErr(); err != nil {
 			c.common.Logger.Debugf(ctx, "Error stopping the sender: %v", err)
 
+			// The sender saw the broken connection before the receiver.
+			if c.common.PayloadTrustEnabled() {
+				res.connectionFailed = true
+			}
+
 			stopReceiver()
 			<-r.IsStopped()
+			res.attested = r.WasAttested()
 			break
 		}
 
@@ -471,45 +492,92 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, initi
 			stopReceiver()
 			<-r.IsStopped()
 		}
+		res.attested = r.WasAttested()
 	case <-r.IsStopped():
 		stopSender()
 		<-c.sender.IsStopped()
+		res.attestationFailed = r.WasAttestationFailure()
+		res.connectionFailed = r.WasConnectionError()
+		res.attested = r.WasAttested()
 	}
-	return r.Throttle()
+	if t := r.Throttle(); t != nil {
+		if t.RetryAfter.Defined {
+			res.retryAfter = t.RetryAfter.Duration
+		} else {
+			res.unavailable = true
+			res.responded = !t.FirstResponse
+		}
+	}
+	return
+}
+
+// cycleResult describes how a runOneCycle call ended.
+type cycleResult struct {
+	attestationFailed bool
+	connectionFailed  bool
+	attested          bool
+	nextDelay         time.Duration // next interval of the retry sequence
+	retryAfter        time.Duration // server-requested delay (RetryInfo), if any
+	unavailable       bool          // UNAVAILABLE response without RetryInfo
+	responded         bool          // a response preceded the UNAVAILABLE one
 }
 
 func (c *wsClient) runUntilStopped(ctx context.Context) {
 	// Iterates until we detect that the client is stopping.
 	sendFirstMessage := true
-	var retryAfter time.Duration
-	var throttleBackoff types.BackoffPolicy
+
+	// One backoff policy spans a retry sequence: dial failures, UNAVAILABLE
+	// responses without RetryInfo and, with payload trust enabled, post-dial
+	// failures advance the same curve. A productive or attested cycle ends
+	// the sequence.
+	var bpolicy types.BackoffPolicy
+	var delay time.Duration
+
 	for {
 		if c.common.IsStopping() {
 			return
 		}
+		if bpolicy == nil {
+			bpolicy = c.newBackoffPolicy()
+		}
 
-		throttle := c.runOneCycle(ctx, sendFirstMessage, retryAfter)
-		sendFirstMessage = false
-		switch {
-		case throttle == nil:
-			throttleBackoff = nil
-			retryAfter = 0
-		case throttle.RetryAfter.Defined:
-			throttleBackoff = nil
-			retryAfter = throttle.RetryAfter.Duration
-		default:
-			// Keep backing off across reconnects until the server sends
-			// a response other than UNAVAILABLE.
-			if throttleBackoff == nil || !throttle.FirstResponse {
-				throttleBackoff = c.newBackoffPolicy()
+		res := c.runOneCycle(ctx, sendFirstMessage, bpolicy, delay)
+		failed := res.attestationFailed || res.connectionFailed || res.unavailable
+		// An UNAVAILABLE first response continues the streak even if attested.
+		productive := res.responded || (res.attested && !res.unavailable)
+		if productive || !failed {
+			// A server that responded or attested ends any earlier failure
+			// streak. So does an exhausted policy, after its last interval.
+			bpolicy, delay = nil, 0
+		}
+		if failed {
+			if bpolicy == nil {
+				bpolicy = c.newBackoffPolicy()
+				delay = bpolicy.NextBackOff()
+			} else {
+				delay = res.nextDelay
 			}
-			retryAfter = throttleBackoff.NextBackOff()
-			if retryAfter < 0 {
-				// policy is exhausted. start a new retry sequence.
-				throttleBackoff = c.newBackoffPolicy()
-				retryAfter = throttleBackoff.NextBackOff()
+			reason := "Connection closed abnormally"
+			if res.unavailable {
+				reason = "Server is unavailable"
+			}
+			if res.attestationFailed {
+				reason = "Payload trust verification failed"
+			}
+			if delay < 0 {
+				// The policy is exhausted: end the sequence and retry now.
+				bpolicy, delay = nil, 0
+				c.common.Logger.Errorf(ctx, "%s, will retry now.", reason)
+			} else {
+				c.common.Logger.Errorf(ctx, "%s, will retry in %v.", reason, delay)
 			}
 		}
+		if res.retryAfter > delay {
+			// Honor a server's throttling request (RetryInfo).
+			delay = res.retryAfter
+		}
+
+		sendFirstMessage = false
 	}
 }
 
