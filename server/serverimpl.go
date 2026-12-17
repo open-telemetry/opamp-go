@@ -72,11 +72,11 @@ var _ OpAMPServer = (*server)(nil)
 
 // innerHTTPHandler implements the http.Handler interface so it can be used by functions
 // that require the type (like Middleware) without exposing ServeHTTP directly on server.
-type innerHTTPHander struct {
+type innerHTTPHandler struct {
 	httpHandlerFunc http.HandlerFunc
 }
 
-func (i innerHTTPHander) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
+func (i innerHTTPHandler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	i.httpHandlerFunc(writer, request)
 }
 
@@ -136,7 +136,7 @@ func (s *server) Start(settings StartSettings) error {
 		path = defaultOpAMPPath
 	}
 
-	handler := innerHTTPHander{s.httpHandler}
+	handler := innerHTTPHandler{s.httpHandler}
 
 	if settings.HTTPMiddleware != nil {
 		mux.Handle(path, settings.HTTPMiddleware(handler))
@@ -383,7 +383,21 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 	if s.settings.MaxMessageSize >= 0 {
 		wsConn.SetReadLimit(s.settings.MaxMessageSize)
 	}
-	agentConn := newWSConnection(wsConn, s.settings.MaxMessageSize)
+	agentConn := newWSConnection(wsConn, s.settings.MaxMessageSize, s.settings.PayloadSigner != nil)
+
+	extendReadDeadline := func() {}
+	if interval := s.settings.WebSocketPingInterval; interval > 0 {
+		timeout, raised := wsKeepaliveTimeout(interval, s.settings.WebSocketPongTimeout)
+		if raised {
+			s.logger.Debugf(reqCtx, "WebSocketPongTimeout %v is below 2 * WebSocketPingInterval, using %v",
+				s.settings.WebSocketPongTimeout, timeout)
+		}
+		stop := startWSKeepalive(wsConn, interval, timeout, func(err error) {
+			s.logger.Errorf(context.Background(), "Cannot send a WebSocket ping, closing the connection: %v", err)
+		})
+		defer stop()
+		extendReadDeadline = func() { _ = wsConn.SetReadDeadline(time.Now().Add(timeout)) }
+	}
 
 	defer func() {
 		// Close the connection when all is done.
@@ -409,6 +423,10 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 	for {
 		msgContext := context.Background() // reqContext is cancelled when the ServerHTTP method is returned, for WebSockets connections this happens before this loop even starts.
 		request := protobufs.AgentToServer{}
+
+		// Refresh the deadline right before reading, so time spent processing the
+		// previous message doesn't count against the peer.
+		extendReadDeadline()
 
 		// Block until the next message can be read.
 		mt, msgBytes, err := wsConn.ReadMessage()
@@ -446,6 +464,16 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 			continue
 		}
 
+		// The first AgentToServer decides whether this connection is
+		// attested: the Agent requires it and the server has a signer.
+		if !agentConn.isNegotiated() {
+			if s.settings.PayloadSigner != nil && agentRequiresAttestation(request.Capabilities) {
+				tofu := agentRequestsTOFU(request.Capabilities)
+				agentConn.enableSigning(newConnectionSigningState(msgContext, s.settings.PayloadSigner, tofu))
+			}
+			agentConn.markNegotiated()
+		}
+
 		response := connectionCallbacks.OnMessage(msgContext, agentConn, &request)
 		if response == nil { // No send message when 'response' is empty
 			continue
@@ -460,6 +488,11 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 			}
 			sentCustomCapabilities = true
 		}
+		// Offers is advertised only to Agents that require attestation, as
+		// the spec recommends.
+		if agentConn.isAttested() {
+			response.Capabilities = addOffersAttestationBit(response.Capabilities)
+		}
 
 		err = agentConn.Send(msgContext, response)
 		if err != nil {
@@ -469,6 +502,72 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 			break
 		}
 	}
+}
+
+// wsKeepaliveTimeout returns the read timeout to use for the given ping interval.
+// It is never shorter than two intervals, otherwise an idle but healthy agent would
+// be cut off between pings. The bool is true when a configured value was raised.
+func wsKeepaliveTimeout(interval, timeout time.Duration) (time.Duration, bool) {
+	min := 2 * interval
+	if timeout <= 0 {
+		return min, false
+	}
+	if timeout < min {
+		return min, true
+	}
+	return timeout, false
+}
+
+// startWSKeepalive makes the connection detect dead peers. It sends a ping every
+// interval and requires some traffic (a message, ping or pong) from the peer within
+// timeout, otherwise reads fail with a timeout and the connection is closed by the
+// caller. If a ping can't be written, onPingError is called and the connection is
+// closed, which also unblocks a Send that is stuck writing to the peer. The returned
+// func stops the ping loop.
+func startWSKeepalive(wsConn *websocket.Conn, interval, timeout time.Duration, onPingError func(error)) func() {
+	extend := func() { _ = wsConn.SetReadDeadline(time.Now().Add(timeout)) }
+	extend()
+	wsConn.SetPongHandler(func(string) error {
+		extend()
+		return nil
+	})
+	// Same as the default ping handler, but also refreshes the read deadline.
+	wsConn.SetPingHandler(func(appData string) error {
+		extend()
+		err := wsConn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(time.Second))
+		if errors.Is(err, websocket.ErrCloseSent) {
+			return nil
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return nil
+		}
+		return err
+	})
+
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if err := wsConn.WriteControl(websocket.PingMessage, nil, time.Now().Add(timeout)); err != nil {
+					// ErrCloseSent and net.ErrClosed mean the connection is already
+					// being shut down, which isn't worth reporting.
+					if !errors.Is(err, websocket.ErrCloseSent) && !errors.Is(err, net.ErrClosed) {
+						onPingError(err)
+					}
+					_ = wsConn.Close()
+					return
+				}
+			}
+		}
+	}()
+	var once sync.Once
+	return func() { once.Do(func() { close(done) }) }
 }
 
 func readAllLimited(w http.ResponseWriter, r io.ReadCloser, limit int64, kind string) ([]byte, error) {
@@ -560,6 +659,7 @@ func (s *server) handlePlainHTTPRequest(req *http.Request, w http.ResponseWriter
 
 	response := connectionCallbacks.OnMessage(req.Context(), agentConn, &request)
 
+	isNoOp := response == nil
 	if response == nil {
 		response = &protobufs.ServerToAgent{}
 	}
@@ -569,14 +669,42 @@ func (s *server) handlePlainHTTPRequest(req *http.Request, w http.ResponseWriter
 		response.InstanceUid = request.InstanceUid
 	}
 
-	// Return the CustomCapabilities
-	// Note that unlike a WebSocket response, this is included in all HTTP responses.
-	response.CustomCapabilities = &protobufs.CustomCapabilities{
-		Capabilities: s.settings.CustomCapabilities,
+	// Over HTTP every signed response carries the chain; the Agent ignores
+	// it once pinned.
+	var responseMessage proto.Message = response
+	if s.settings.PayloadSigner != nil && agentRequiresAttestation(request.Capabilities) && isNoOp &&
+		len(s.settings.CustomCapabilities) == 0 {
+		// A no-op response is sent as an unsigned heartbeat (instance_uid
+		// only). Custom capabilities make the response substantive, so it is
+		// signed instead; the Offers bit adds nothing for an attested Agent.
+		responseMessage = &protobufs.ServerToAgent{InstanceUid: response.InstanceUid}
+	} else {
+		// Return the CustomCapabilities
+		// Note that unlike a WebSocket response, this is included in all HTTP responses.
+		response.CustomCapabilities = &protobufs.CustomCapabilities{
+			Capabilities: s.settings.CustomCapabilities,
+		}
+
+		// Offers is advertised only to Agents that require attestation, as
+		// the spec recommends.
+		if s.settings.PayloadSigner != nil && agentRequiresAttestation(request.Capabilities) {
+			response.Capabilities = addOffersAttestationBit(response.Capabilities)
+			tofu := agentRequestsTOFU(request.Capabilities)
+			state := newConnectionSigningState(req.Context(), s.settings.PayloadSigner, tofu)
+			envelope, sigErr := state.signOutgoing(req.Context(), response)
+			if sigErr != nil {
+				// A signer outage is transient: 503 makes clients retry
+				// with their BackoffPolicy.
+				s.logger.Errorf(req.Context(), "Cannot sign HTTP response: %v", sigErr)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			responseMessage = envelope
+		}
 	}
 
 	// Marshal the response.
-	bodyBytes, err = proto.Marshal(response)
+	bodyBytes, err = proto.Marshal(responseMessage)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
