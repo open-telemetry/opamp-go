@@ -1073,7 +1073,7 @@ func TestServerAttachAcceptConnection(t *testing.T) {
 }
 
 func TestServerAttachRejectsWebSocketAfterStop(t *testing.T) {
-	fiveSeconds := 5 * time.Second
+	customRetryAfter := 5 * time.Second
 	zero := time.Duration(0)
 	tests := []struct {
 		name              string
@@ -1081,7 +1081,7 @@ func TestServerAttachRejectsWebSocketAfterStop(t *testing.T) {
 		wantRetryAfter    []string
 	}{
 		{name: "default", wantRetryAfter: []string{"30"}},
-		{name: "custom", stoppedRetryAfter: &fiveSeconds, wantRetryAfter: []string{"5"}},
+		{name: "custom", stoppedRetryAfter: &customRetryAfter, wantRetryAfter: []string{"5"}},
 		{name: "zero omits header", stoppedRetryAfter: &zero},
 	}
 	for _, tt := range tests {
