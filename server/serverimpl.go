@@ -108,7 +108,11 @@ func (s *server) Attach(settings Settings) (HTTPHandlerFunc, ConnContext, error)
 	}
 	s.wsConnsMu.Lock()
 	if s.wsConnsStopped {
+		// The new WaitGroup also counts the previous one, so the next Stop
+		// waits for handlers that a timed-out Stop left running.
+		prev := s.wsConnsWg
 		s.wsConnsWg = &sync.WaitGroup{}
+		s.wsConnsWg.Go(prev.Wait)
 		s.wsConnsStopped = false
 	}
 	s.wsConnsMu.Unlock()

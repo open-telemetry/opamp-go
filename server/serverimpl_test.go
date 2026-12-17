@@ -228,6 +228,53 @@ func TestServerStopWithCanceledContextDoesNotWaitForBlockedWrites(t *testing.T) 
 	senders.Wait()
 }
 
+func TestServerStopAfterRestartWaitsForPreviousConnectionClose(t *testing.T) {
+	var connected, closing, closed atomic.Bool
+	release := make(chan struct{})
+	callbacks := types.Callbacks{
+		OnConnecting: func(request *http.Request) types.ConnectionResponse {
+			return types.ConnectionResponse{Accept: true, ConnectionCallbacks: types.ConnectionCallbacks{
+				OnConnected: func(ctx context.Context, conn types.Connection) { connected.Store(true) },
+				OnConnectionClose: func(conn types.Connection) {
+					closing.Store(true)
+					<-release
+					closed.Store(true)
+				},
+			}}
+		},
+	}
+	settings := &StartSettings{Settings: Settings{Callbacks: callbacks}}
+	srv := startServer(t, settings)
+
+	conn, _, err := dialClient(settings)
+	require.NoError(t, err)
+	defer conn.Close()
+	eventually(t, func() bool { return connected.Load() })
+
+	// The first Stop times out while OnConnectionClose is blocked.
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	assert.ErrorIs(t, srv.Stop(ctx), context.DeadlineExceeded)
+	eventually(t, func() bool { return closing.Load() })
+
+	settings.ListenEndpoint = testhelpers.GetAvailableLocalAddress()
+	require.NoError(t, srv.Start(*settings))
+
+	stopped := make(chan bool)
+	go func() {
+		assert.NoError(t, srv.Stop(context.Background()))
+		stopped <- closed.Load()
+	}()
+	select {
+	case <-stopped:
+		close(release)
+		t.Fatal("Stop returned while OnConnectionClose of a connection from before the restart was still running")
+	case <-time.After(time.Second):
+	}
+	close(release)
+	assert.True(t, <-stopped)
+}
+
 func TestServerAddrWithNonZeroPort(t *testing.T) {
 	srv := New(&sharedinternal.NopLogger{})
 	require.NotNil(t, srv)
