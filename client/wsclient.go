@@ -288,9 +288,11 @@ func (c *wsClient) tryConnectOnce(ctx context.Context) (retryAfter sharedinterna
 	// RFC 6455, so run the dial outside strict FIPS 140-3 enforcement
 	// (GODEBUG=fips140=only) or it panics. TLS negotiation is not affected,
 	// crypto/tls keeps its FIPS-only algorithm selection in every mode.
+	serverURL := c.url.String()
+	header := c.getHeader()
 	var conn *websocket.Conn
 	sharedinternal.WithoutFIPSEnforcement(func() {
-		conn, resp, err = c.dialer.DialContext(ctx, c.url.String(), c.getHeader())
+		conn, resp, err = c.dialer.DialContext(ctx, serverURL, header)
 	})
 	if err != nil {
 		if !c.common.IsStopping() {
