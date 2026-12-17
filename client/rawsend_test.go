@@ -53,17 +53,11 @@ func TestSendRawMessage(t *testing.T) {
 	caps := coreCapabilities | protobufs.AgentCapabilities_AgentCapabilities_AcceptsRestartCommand
 	require.NoError(t, c.SetCapabilities(&caps))
 
-	// While the client is not connected, SendRawMessage waits until ctx ends.
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	assert.ErrorIs(t, c.SendRawMessage(ctx, raw), context.DeadlineExceeded)
-
-	// A message passed before the connection is up is written after the client's first message.
-	sent := make(chan error, 1)
-	go func() { sent <- c.SendRawMessage(context.Background(), raw) }()
+	// A message passed before the connection is up waits, and is written after the client's
+	// first message.
 	require.NoError(t, c.Start(context.Background(), settings))
 	defer c.Stop(context.Background())
-	require.NoError(t, <-sent)
+	require.NoError(t, c.SendRawMessage(context.Background(), raw))
 
 	select {
 	case m := <-others:
@@ -104,6 +98,34 @@ func TestSendRawMessage(t *testing.T) {
 	assert.Equal(t, 1, raws, "the message is written once, as it is")
 }
 
+// Misuse fails instead of processing another agent's messages as the client's own:
+// SendRawMessage without OnOtherAgentMessage, and the callback with payload trust
+// verification, which rejects messages for other agents.
+func TestSendRawMessageNeedsCallback(t *testing.T) {
+	srv := internal.StartMockServer(t)
+	defer srv.Close()
+	c := NewWebSocket(nil)
+	settings := types.StartSettings{OpAMPServerURL: "ws://" + srv.Endpoint}
+	prepareClient(t, &settings, c)
+	require.NoError(t, c.Start(context.Background(), settings))
+	defer c.Stop(context.Background())
+	assert.Error(t, c.SendRawMessage(context.Background(), &protobufs.AgentToServer{InstanceUid: []byte{5}}))
+
+	testClients(t, func(t *testing.T, client OpAMPClient) {
+		settings := types.StartSettings{
+			OpAMPServerURL:       "ws://" + srv.Endpoint,
+			PayloadTrustProvider: newE2EPKI(t).fixedAnchor(t),
+			Callbacks: types.Callbacks{
+				OnOtherAgentMessage: func(context.Context, *protobufs.ServerToAgent) {},
+			},
+		}
+		prepareClient(t, &settings, client)
+		caps := attestedCaps
+		require.NoError(t, client.SetCapabilities(&caps))
+		assert.Error(t, client.Start(context.Background(), settings))
+	})
+}
+
 // While a proxy sends all the time, the client still sends its own heartbeats, and Stop
 // still writes its AgentDisconnect. Senders that are waiting return when their ctx ends.
 func TestSendRawMessageAllTheTime(t *testing.T) {
@@ -127,6 +149,9 @@ func TestSendRawMessageAllTheTime(t *testing.T) {
 		OpAMPServerURL:    "ws://" + srv.Endpoint,
 		HeartbeatInterval: &heartbeat,
 		Capabilities:      coreCapabilities | protobufs.AgentCapabilities_AgentCapabilities_ReportsHeartbeat,
+		Callbacks: types.Callbacks{
+			OnOtherAgentMessage: func(context.Context, *protobufs.ServerToAgent) {},
+		},
 	}
 	prepareClient(t, &settings, c)
 	require.NoError(t, c.Start(context.Background(), settings))

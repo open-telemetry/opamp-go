@@ -199,6 +199,10 @@ func (c *ClientCommon) PrepareStart(
 	if settings.DialContext != nil && settings.ProxyURL != "" {
 		return ErrDialContextAndProxyURL
 	}
+	// Payload trust verification rejects a signed message for another agent.
+	if settings.Callbacks.OnOtherAgentMessage != nil && settings.PayloadTrustProvider != nil {
+		return errors.New("Callbacks.OnOtherAgentMessage cannot be combined with PayloadTrustProvider")
+	}
 	// Deprecated: Use client.SetCapabilities() instead.
 	if settings.Capabilities != 0 {
 		c.Logger.Errorf(ctx, "settings.Capabilities is deprecated, use client.SetCapabilities() instead")

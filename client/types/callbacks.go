@@ -90,16 +90,20 @@ type Callbacks struct {
 	OnMessage func(ctx context.Context, msg *MessageData)
 
 	// OnOtherAgentMessage, if set, receives the messages for other agents that a proxy
-	// serves over this client's WebSocket connection, and sends for with the WebSocket
-	// client's SendRawMessage. The client does not process these messages. The proxy passes
-	// them on, or drops them if it does not know the agent. Like OnMessage, it should
-	// return quickly.
+	// serves over this client's WebSocket connection. The proxy sends their messages with
+	// the WebSocket client's SendRawMessage. The client does not process the messages for
+	// other agents. The proxy passes them on, or drops them if it does not know the agent.
+	// Like OnMessage, it should return quickly.
 	//
 	// A message is for another agent when its instance uid is set and is neither the
 	// client's instance uid nor one that the client used earlier on the same connection.
 	// So the proxy must not serve an agent with one of these uids, and the Server must
 	// address an AgentIdentification to the instance uid that the agent has used so far, as
 	// the specification requires.
+	//
+	// It cannot be combined with StartSettings.PayloadTrustProvider, because payload trust
+	// verification rejects a signed message that is addressed to another agent. Start
+	// returns an error if both are set.
 	//
 	// If it is nil, every message is processed as the client's own.
 	OnOtherAgentMessage func(ctx context.Context, msg *protobufs.ServerToAgent)
