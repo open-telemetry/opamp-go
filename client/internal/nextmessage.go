@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"bytes"
 	"sync"
 
 	"github.com/open-telemetry/opamp-go/protobufs"
@@ -28,6 +29,14 @@ func NewNextMessage() NextMessage {
 	}
 }
 
+// InstanceUid returns a copy of the instance UID the next message carries,
+// i.e. the Agent's current instance UID.
+func (s *NextMessage) InstanceUid() []byte {
+	s.messageMutex.Lock()
+	defer s.messageMutex.Unlock()
+	return bytes.Clone(s.nextMessage.InstanceUid)
+}
+
 // Update applies the specified modifier function to the next message that will be sent
 // and marks the message as pending to be sent.
 //
@@ -42,14 +51,6 @@ func (s *NextMessage) Update(modifier func(msg *protobufs.AgentToServer)) (messa
 	sending := s.nextMessageSending
 	s.messageMutex.Unlock()
 	return sending
-}
-
-// InstanceUid returns the instance uid that the next message will carry, without
-// marking anything as pending.
-func (s *NextMessage) InstanceUid() []byte {
-	s.messageMutex.Lock()
-	defer s.messageMutex.Unlock()
-	return s.nextMessage.InstanceUid
 }
 
 // PopPending returns the next message to be sent, if it is pending or nil otherwise.

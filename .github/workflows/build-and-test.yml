@@ -34,6 +34,22 @@ jobs:
       - name: Build and Test
         run: make
 
+  govulncheck:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          # Scan with the latest Go release so standard library fixes are reported.
+          go-version: stable
+          cache: false
+      - name: Run govulncheck
+        run: make govulncheck
+
   test-coverage:
     runs-on: ubuntu-latest
     steps:
