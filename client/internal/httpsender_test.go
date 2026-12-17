@@ -734,13 +734,13 @@ func TestHTTPSenderSetProxy(t *testing.T) {
 			wg.Add(2)
 			go func() {
 				defer wg.Done()
-				// The copy ends with an error when either side is closed with
-				// data still on the way, which happens when the test ends.
-				_, _ = io.Copy(targetConn, clientConn)
+				_, err := io.Copy(targetConn, clientConn)
+				assert.NoError(t, err, "proxy encountered an error copying to destination")
 			}()
 			go func() {
 				defer wg.Done()
-				_, _ = io.Copy(clientConn, targetConn)
+				_, err := io.Copy(clientConn, targetConn)
+				assert.NoError(t, err, "proxy encountered an error copying to client")
 			}()
 			wg.Wait()
 		}))
