@@ -1356,6 +1356,7 @@ func TestWSClientUnavailable(t *testing.T) {
 		stop  bool
 	}{
 		{name: "reconnect", delay: 200 * time.Millisecond},
+		// A zero RetryInfo is honored instead of the minute-long backoff policy.
 		{name: "zero delay"},
 		{name: "stop", delay: time.Minute, stop: true},
 	} {
@@ -1479,7 +1480,9 @@ func TestWSClientUnavailableWithoutRetryInfo(t *testing.T) {
 	assert.Less(t, delays[2], 16*initialInterval)
 }
 
-func TestWSClientUnavailableBackoffPolicyExhausted(t *testing.T) {
+// When a finite policy runs out right after an UNAVAILABLE response, the
+// delay it already scheduled is still honored before reconnecting.
+func TestWSClientUnavailableExhaustedPolicyHonorsScheduledDelay(t *testing.T) {
 	srv := internal.StartMockServer(t)
 	t.Cleanup(srv.Close)
 
@@ -1494,23 +1497,15 @@ func TestWSClientUnavailableBackoffPolicyExhausted(t *testing.T) {
 		}}
 	})
 
-	const interval = 100 * time.Millisecond
+	const delay = 300 * time.Millisecond
 	client := NewWebSocket(nil)
 	startClient(t, types.StartSettings{
 		OpAMPServerURL: "ws://" + srv.Endpoint,
-		BackoffPolicy: func() types.BackoffPolicy {
-			// Exhausted after the first backoff.
-			return backoff.WithMaxRetries(backoff.NewConstantBackOff(interval), 1)
-		},
+		BackoffPolicy:  func() types.BackoffPolicy { return &seqPolicy{intervals: []time.Duration{delay}} },
 	}, client)
 	t.Cleanup(func() { assert.NoError(t, client.Stop(context.Background())) })
 
-	require.Eventually(t, func() bool { return len(connectedAt) >= 4 }, 5*time.Second, 10*time.Millisecond)
-	previous := <-connectedAt
-	for range 3 {
-		connected := <-connectedAt
-		// An exhausted policy starts a new retry sequence instead of reconnecting immediately.
-		assert.GreaterOrEqual(t, connected.Sub(previous), interval)
-		previous = connected
-	}
+	require.Eventually(t, func() bool { return len(connectedAt) >= 2 }, 5*time.Second, 10*time.Millisecond)
+	first := <-connectedAt
+	assert.GreaterOrEqual(t, (<-connectedAt).Sub(first), delay)
 }

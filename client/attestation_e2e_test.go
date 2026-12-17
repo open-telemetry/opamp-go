@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -385,4 +386,56 @@ func TestAttestationE2EExhaustedPolicyHonorsScheduledDelay(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	assert.GreaterOrEqual(t, connects[1].Sub(connects[0]), delay)
+}
+
+// UNAVAILABLE responses without RetryInfo keep the backoff growing even
+// though each of them is signed and accepted.
+func TestAttestationE2EUnavailableBacksOff(t *testing.T) {
+	const initialInterval = 50 * time.Millisecond
+	pki := newE2EPKI(t)
+
+	var mu sync.Mutex
+	var connects []time.Time
+	srv := startE2EServer(t, testhelpers.GetAvailableLocalAddress(), e2eServerOpts{
+		signer: pki.signer,
+		onMessage: func(int32, *protobufs.AgentToServer) *protobufs.ServerToAgent {
+			return &protobufs.ServerToAgent{ErrorResponse: &protobufs.ServerErrorResponse{
+				Type: protobufs.ServerErrorResponseType_ServerErrorResponseType_Unavailable,
+			}}
+		},
+		onConnected: func(context.Context, servertypes.Connection) {
+			mu.Lock()
+			connects = append(connects, time.Now())
+			mu.Unlock()
+		},
+	})
+
+	c := NewWebSocket(nil)
+	caps := attestedCaps
+	require.NoError(t, c.SetCapabilities(&caps))
+	require.NoError(t, c.SetAgentDescription(createAgentDescr()))
+	require.NoError(t, c.Start(context.Background(), types.StartSettings{
+		OpAMPServerURL:       "ws://" + strings.Replace(srv.addr, "127.0.0.1", "localhost", 1) + "/v1/opamp",
+		InstanceUid:          genNewInstanceUid(t),
+		PayloadTrustProvider: pki.fixedAnchor(t),
+		BackoffPolicy: func() types.BackoffPolicy {
+			return backoff.NewExponentialBackOff(
+				backoff.WithInitialInterval(initialInterval),
+				backoff.WithRandomizationFactor(0),
+				backoff.WithMultiplier(4),
+			)
+		},
+	}))
+	t.Cleanup(func() { _ = c.Stop(context.Background()) })
+
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(connects) >= 3
+	}, e2eTimeout, 10*time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.GreaterOrEqual(t, connects[1].Sub(connects[0]), initialInterval)
+	// Consecutive UNAVAILABLE responses increase the delay.
+	assert.GreaterOrEqual(t, connects[2].Sub(connects[1]), 4*initialInterval)
 }

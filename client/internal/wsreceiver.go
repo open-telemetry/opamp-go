@@ -14,13 +14,6 @@ import (
 	"github.com/open-telemetry/opamp-go/signing"
 )
 
-// Throttle describes the UNAVAILABLE response that ended a WebSocket session.
-type Throttle struct {
-	RetryAfter internal.OptionalDuration
-	// FirstResponse is true if it was the first on the connection, so backoff continues.
-	FirstResponse bool
-}
-
 // wsReceiver implements the WebSocket client's receiving portion of OpAMP protocol.
 type wsReceiver struct {
 	conn      *websocket.Conn
@@ -36,13 +29,17 @@ type wsReceiver struct {
 	stopped chan struct{}
 
 	onThrottle func()
-	throttle   *Throttle
+	retryAfter internal.OptionalDuration
 
 	// Why the loop exited; set before stopped is closed, so read only after
 	// <-IsStopped(). connectionError is an abnormal close with attestation
-	// enabled, which usually means the server cannot sign.
+	// enabled, which usually means the server cannot sign. unavailable is an
+	// UNAVAILABLE response without RetryInfo, and afterResponse means another
+	// response preceded it.
 	attestationFailure bool
 	connectionError    bool
+	unavailable        bool
+	afterResponse      bool
 }
 
 // NewWSReceiver creates a new Receiver that uses WebSocket to receive
@@ -113,9 +110,21 @@ func (r *wsReceiver) WasConnectionError() bool {
 	return r.connectionError
 }
 
-// Throttle must be called after IsStopped is closed.
-func (r *wsReceiver) Throttle() *Throttle {
-	return r.throttle
+// WasUnavailable reports whether the server sent an UNAVAILABLE response
+// without RetryInfo. Only valid after <-IsStopped() returns.
+func (r *wsReceiver) WasUnavailable() bool {
+	return r.unavailable
+}
+
+// WasUnavailableAfterResponse reports whether another response preceded that
+// UNAVAILABLE response. Only valid after <-IsStopped() returns.
+func (r *wsReceiver) WasUnavailableAfterResponse() bool {
+	return r.afterResponse
+}
+
+// RetryAfter must be called after IsStopped is closed.
+func (r *wsReceiver) RetryAfter() time.Duration {
+	return r.retryAfter.Duration
 }
 
 // ReceiverLoop runs the receiver loop.
@@ -128,7 +137,7 @@ func (r *wsReceiver) ReceiverLoop(ctx context.Context) {
 
 	defer func() { close(r.stopped) }()
 
-	firstResponse := true
+	responded := false
 
 	for {
 		select {
@@ -169,19 +178,21 @@ func (r *wsReceiver) ReceiverLoop(ctx context.Context) {
 					}
 					return
 				}
-				if r.throttle != nil {
+				if r.retryAfter.Defined || r.unavailable {
 					// Keep reading for the WebSocket close handshake.
 					continue
 				}
 
-				retryAfter, unavailable := r.processor.ProcessReceivedMessage(ctx, res.message)
+				var unavailable bool
+				r.retryAfter, unavailable = r.processor.ProcessReceivedMessage(ctx, res.message)
 				if unavailable {
-					r.throttle = &Throttle{RetryAfter: retryAfter, FirstResponse: firstResponse}
+					r.unavailable = !r.retryAfter.Defined
+					r.afterResponse = responded
 					if r.onThrottle != nil {
 						r.onThrottle()
 					}
 				}
-				firstResponse = false
+				responded = true
 			}
 		}
 	}
