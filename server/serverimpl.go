@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"google.golang.org/protobuf/proto"
@@ -250,6 +251,20 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 	}
 	agentConn := newWSConnection(wsConn, s.settings.MaxMessageSize, s.settings.PayloadSigner != nil)
 
+	extendReadDeadline := func() {}
+	if interval := s.settings.WebSocketPingInterval; interval > 0 {
+		timeout, raised := wsKeepaliveTimeout(interval, s.settings.WebSocketPongTimeout)
+		if raised {
+			s.logger.Debugf(reqCtx, "WebSocketPongTimeout %v is below 2 * WebSocketPingInterval, using %v",
+				s.settings.WebSocketPongTimeout, timeout)
+		}
+		stop := startWSKeepalive(wsConn, interval, timeout, func(err error) {
+			s.logger.Errorf(context.Background(), "Cannot send a WebSocket ping, closing the connection: %v", err)
+		})
+		defer stop()
+		extendReadDeadline = func() { _ = wsConn.SetReadDeadline(time.Now().Add(timeout)) }
+	}
+
 	defer func() {
 		// Close the connection when all is done.
 		defer func() {
@@ -274,6 +289,10 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 	for {
 		msgContext := context.Background() // reqContext is cancelled when the ServerHTTP method is returned, for WebSockets connections this happens before this loop even starts.
 		request := protobufs.AgentToServer{}
+
+		// Refresh the deadline right before reading, so time spent processing the
+		// previous message doesn't count against the peer.
+		extendReadDeadline()
 
 		// Block until the next message can be read.
 		mt, msgBytes, err := wsConn.ReadMessage()
@@ -349,6 +368,72 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 			break
 		}
 	}
+}
+
+// wsKeepaliveTimeout returns the read timeout to use for the given ping interval.
+// It is never shorter than two intervals, otherwise an idle but healthy agent would
+// be cut off between pings. The bool is true when a configured value was raised.
+func wsKeepaliveTimeout(interval, timeout time.Duration) (time.Duration, bool) {
+	min := 2 * interval
+	if timeout <= 0 {
+		return min, false
+	}
+	if timeout < min {
+		return min, true
+	}
+	return timeout, false
+}
+
+// startWSKeepalive makes the connection detect dead peers. It sends a ping every
+// interval and requires some traffic (a message, ping or pong) from the peer within
+// timeout, otherwise reads fail with a timeout and the connection is closed by the
+// caller. If a ping can't be written, onPingError is called and the connection is
+// closed, which also unblocks a Send that is stuck writing to the peer. The returned
+// func stops the ping loop.
+func startWSKeepalive(wsConn *websocket.Conn, interval, timeout time.Duration, onPingError func(error)) func() {
+	extend := func() { _ = wsConn.SetReadDeadline(time.Now().Add(timeout)) }
+	extend()
+	wsConn.SetPongHandler(func(string) error {
+		extend()
+		return nil
+	})
+	// Same as the default ping handler, but also refreshes the read deadline.
+	wsConn.SetPingHandler(func(appData string) error {
+		extend()
+		err := wsConn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(time.Second))
+		if errors.Is(err, websocket.ErrCloseSent) {
+			return nil
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return nil
+		}
+		return err
+	})
+
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if err := wsConn.WriteControl(websocket.PingMessage, nil, time.Now().Add(timeout)); err != nil {
+					// ErrCloseSent and net.ErrClosed mean the connection is already
+					// being shut down, which isn't worth reporting.
+					if !errors.Is(err, websocket.ErrCloseSent) && !errors.Is(err, net.ErrClosed) {
+						onPingError(err)
+					}
+					_ = wsConn.Close()
+					return
+				}
+			}
+		}
+	}()
+	var once sync.Once
+	return func() { once.Do(func() { close(done) }) }
 }
 
 func readAllLimited(w http.ResponseWriter, r io.ReadCloser, limit int64, kind string) ([]byte, error) {
