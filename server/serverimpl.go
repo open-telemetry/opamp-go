@@ -28,9 +28,8 @@ var errAlreadyStarted = errors.New("already started")
 const (
 	// wsCloseFrameTimeout bounds the close frame write during Stop.
 	wsCloseFrameTimeout = time.Second
-	// wsStoppedRetryAfterSeconds is sent with 503 to WebSocket requests that
-	// arrive after Stop.
-	wsStoppedRetryAfterSeconds = 30
+	// defaultStoppedRetryAfter is used when Settings.StoppedRetryAfter is nil.
+	defaultStoppedRetryAfter = 30 * time.Second
 
 	defaultOpAMPPath      = "/v1/opamp"
 	headerContentType     = "Content-Type"
@@ -275,6 +274,23 @@ func closeWSConnection(conn *websocket.Conn) {
 	_ = conn.Close()
 }
 
+// stoppedRetryAfterHeader returns the Retry-After value for d, or "" if the
+// header should be omitted. See Settings.StoppedRetryAfter.
+func stoppedRetryAfterHeader(d *time.Duration) string {
+	retryAfter := defaultStoppedRetryAfter
+	if d != nil {
+		retryAfter = *d
+	}
+	if retryAfter <= 0 {
+		return ""
+	}
+	secs := retryAfter / time.Second
+	if retryAfter%time.Second != 0 {
+		secs++
+	}
+	return strconv.FormatInt(int64(secs), 10)
+}
+
 func (s *server) wsStopped() bool {
 	s.wsConnsMu.Lock()
 	defer s.wsConnsMu.Unlock()
@@ -334,7 +350,9 @@ func (s *server) httpHandler(w http.ResponseWriter, req *http.Request) {
 	// still route requests here after Stop. Refuse them before the upgrade so
 	// the agent backs off instead of reconnecting right away.
 	if s.wsStopped() {
-		w.Header().Set("Retry-After", strconv.Itoa(wsStoppedRetryAfterSeconds))
+		if v := stoppedRetryAfterHeader(s.settings.StoppedRetryAfter); v != "" {
+			w.Header().Set("Retry-After", v)
+		}
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}

@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"net"
 	"net/http"
+	"time"
 
 	"github.com/open-telemetry/opamp-go/server/types"
 )
@@ -35,6 +36,15 @@ type Settings struct {
 	// https://github.com/open-telemetry/opamp-spec/blob/main/specification.md#customcapabilities
 	// for more details.
 	CustomCapabilities []string
+
+	// StoppedRetryAfter is the Retry-After value of the 503 response that the
+	// Server sends to WebSocket requests arriving after Stop, for example while
+	// an embedding http.Server is still draining. Lower values let agents
+	// reconnect sooner, e.g. to another server instance during a rolling deploy.
+	// The header carries whole seconds, so a positive value is rounded up to the
+	// next second. If zero or negative, the 503 response has no Retry-After
+	// header and agents use their own backoff. If nil, 30 seconds is used.
+	StoppedRetryAfter *time.Duration
 }
 
 // StartSettings contains the settings for starting an OpAMP Server.

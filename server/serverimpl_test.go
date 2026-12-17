@@ -1073,40 +1073,73 @@ func TestServerAttachAcceptConnection(t *testing.T) {
 }
 
 func TestServerAttachRejectsWebSocketAfterStop(t *testing.T) {
-	var connected atomic.Bool
-	callbacks := types.Callbacks{
-		OnConnecting: func(request *http.Request) types.ConnectionResponse {
-			return types.ConnectionResponse{Accept: true, ConnectionCallbacks: types.ConnectionCallbacks{
-				OnConnected: func(ctx context.Context, conn types.Connection) { connected.Store(true) },
-			}}
-		},
+	fiveSeconds := 5 * time.Second
+	zero := time.Duration(0)
+	tests := []struct {
+		name              string
+		stoppedRetryAfter *time.Duration
+		wantRetryAfter    []string
+	}{
+		{name: "default", wantRetryAfter: []string{"30"}},
+		{name: "custom", stoppedRetryAfter: &fiveSeconds, wantRetryAfter: []string{"5"}},
+		{name: "zero omits header", stoppedRetryAfter: &zero},
 	}
-	srv := New(&sharedinternal.NopLogger{})
-	handlerFunc, _, err := srv.Attach(Settings{Callbacks: callbacks})
-	require.NoError(t, err)
-	hs := httptest.NewServer(http.HandlerFunc(handlerFunc))
-	defer hs.Close()
-	srvUrl := "ws://" + hs.Listener.Addr().String()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var connected atomic.Bool
+			callbacks := types.Callbacks{
+				OnConnecting: func(request *http.Request) types.ConnectionResponse {
+					return types.ConnectionResponse{Accept: true, ConnectionCallbacks: types.ConnectionCallbacks{
+						OnConnected: func(ctx context.Context, conn types.Connection) { connected.Store(true) },
+					}}
+				},
+			}
+			srv := New(&sharedinternal.NopLogger{})
+			handlerFunc, _, err := srv.Attach(Settings{Callbacks: callbacks, StoppedRetryAfter: tt.stoppedRetryAfter})
+			require.NoError(t, err)
+			hs := httptest.NewServer(http.HandlerFunc(handlerFunc))
+			defer hs.Close()
+			srvUrl := "ws://" + hs.Listener.Addr().String()
 
-	conn, _, err := websocket.DefaultDialer.Dial(srvUrl, nil)
-	require.NoError(t, err)
-	defer conn.Close()
-	eventually(t, func() bool { return connected.Load() })
+			conn, _, err := websocket.DefaultDialer.Dial(srvUrl, nil)
+			require.NoError(t, err)
+			defer conn.Close()
+			eventually(t, func() bool { return connected.Load() })
 
-	require.NoError(t, srv.Stop(context.Background()))
+			require.NoError(t, srv.Stop(context.Background()))
 
-	// The open connection gets a close frame.
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
-	_, _, err = conn.ReadMessage()
-	assert.True(t, websocket.IsCloseError(err, websocket.CloseGoingAway), "got %v", err)
+			// The open connection gets a close frame.
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+			_, _, err = conn.ReadMessage()
+			assert.True(t, websocket.IsCloseError(err, websocket.CloseGoingAway), "got %v", err)
 
-	// The embedding server still routes requests here; they are refused
-	// before the upgrade.
-	_, resp, err := websocket.DefaultDialer.Dial(srvUrl, nil)
-	require.ErrorIs(t, err, websocket.ErrBadHandshake)
-	defer resp.Body.Close()
-	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
-	assert.Equal(t, "30", resp.Header.Get("Retry-After"))
+			// The embedding server still routes requests here; they are refused
+			// before the upgrade.
+			_, resp, err := websocket.DefaultDialer.Dial(srvUrl, nil)
+			require.ErrorIs(t, err, websocket.ErrBadHandshake)
+			defer resp.Body.Close()
+			assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+			assert.Equal(t, tt.wantRetryAfter, resp.Header.Values("Retry-After"))
+		})
+	}
+}
+
+func TestStoppedRetryAfterHeader(t *testing.T) {
+	d := func(v time.Duration) *time.Duration { return &v }
+	tests := []struct {
+		in   *time.Duration
+		want string
+	}{
+		{in: nil, want: "30"},
+		{in: d(time.Nanosecond), want: "1"},
+		{in: d(1500 * time.Millisecond), want: "2"},
+		{in: d(2 * time.Second), want: "2"},
+		{in: d(0), want: ""},
+		{in: d(-time.Second), want: ""},
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, stoppedRetryAfterHeader(tt.in), "in=%v", tt.in)
+	}
 }
 
 func TestServerAttachSendMessagePlainHTTP(t *testing.T) {
