@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"strconv"
@@ -284,11 +285,7 @@ func stoppedRetryAfterHeader(d *time.Duration) string {
 	if retryAfter <= 0 {
 		return ""
 	}
-	secs := retryAfter / time.Second
-	if retryAfter%time.Second != 0 {
-		secs++
-	}
-	return strconv.FormatInt(int64(secs), 10)
+	return strconv.FormatInt(int64(math.Ceil(retryAfter.Seconds())), 10)
 }
 
 func (s *server) wsStopped() bool {
