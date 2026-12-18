@@ -288,7 +288,19 @@ func (c *wsClient) tryConnectOnce(ctx context.Context) (retryAfter sharedinterna
 			}
 		}
 	}()
-	conn, resp, err := c.dialer.DialContext(ctx, c.url.String(), c.getHeader())
+	// The handshake checks Sec-WebSocket-Accept, a SHA-1 digest mandated by
+	// RFC 6455, so run the dial outside strict FIPS 140-3 enforcement
+	// (GODEBUG=fips140=only) or it panics. DialContext also runs the TLS
+	// handshake, so the exception covers it too. crypto/tls still negotiates
+	// only FIPS approved algorithms, but strict mode no longer refuses other
+	// operations during the dial. For example, a server certificate with an
+	// RSA key shorter than 2048 bits is accepted.
+	serverURL := c.url.String()
+	header := c.getHeader()
+	var conn *websocket.Conn
+	sharedinternal.WithoutFIPSEnforcement(func() {
+		conn, resp, err = c.dialer.DialContext(ctx, serverURL, header)
+	})
 	if err != nil {
 		if !c.common.IsStopping() {
 			c.common.Callbacks.OnConnectFailed(ctx, err)
