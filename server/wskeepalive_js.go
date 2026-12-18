@@ -1,6 +1,11 @@
 package server
 
-import "github.com/coder/websocket"
+import (
+	"github.com/coder/websocket"
+
+	"github.com/open-telemetry/opamp-go/internal"
+)
 
 // Coder's Accept is a stub on JavaScript.
-func setWSKeepaliveCallbacks(*websocket.AcceptOptions, func()) {}
+func setWSControlCallbacks(*websocket.AcceptOptions, *internal.WSServerControlWriter, *wsKeepalive) {
+}

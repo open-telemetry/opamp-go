@@ -94,6 +94,12 @@ func (w *WSServerControlWriter) Ping(ctx context.Context) error {
 	return w.control(ctx, pingOpcode, nil)
 }
 
+// Pong replies to a Ping with the same payload.
+func (w *WSServerControlWriter) Pong(ctx context.Context, payload []byte) error {
+	const pongOpcode = 10
+	return w.control(ctx, pongOpcode, payload)
+}
+
 // SendClose writes a Close frame. The caller closes the transport afterwards.
 func (w *WSServerControlWriter) SendClose(ctx context.Context, code uint16, reason string) error {
 	payload := binary.BigEndian.AppendUint16(nil, code)

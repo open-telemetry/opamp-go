@@ -380,7 +380,7 @@ func (s *server) httpHandler(w http.ResponseWriter, req *http.Request) {
 		acceptWriter = hijackRecorder
 	}
 	control := hijackRecorder.EnableControlWrites(closeWSTransport)
-	opts := s.wsAcceptOptions
+	opts := *s.wsAcceptOptions
 	var keepalive *wsKeepalive
 	if interval := s.settings.WebSocketPingInterval; interval > 0 {
 		timeout, raised := wsKeepaliveTimeout(interval, s.settings.WebSocketPongTimeout)
@@ -389,11 +389,9 @@ func (s *server) httpHandler(w http.ResponseWriter, req *http.Request) {
 				s.settings.WebSocketPongTimeout, timeout)
 		}
 		keepalive = &wsKeepalive{interval: interval, timeout: timeout, ping: control.Ping}
-		optsWithKeepalive := *opts
-		setWSKeepaliveCallbacks(&optsWithKeepalive, keepalive.extendReadDeadline)
-		opts = &optsWithKeepalive
 	}
-	conn, err := websocket.Accept(acceptWriter, req, opts)
+	setWSControlCallbacks(&opts, control, keepalive)
+	conn, err := websocket.Accept(acceptWriter, req, &opts)
 	if err != nil {
 		s.logger.Errorf(req.Context(), "Cannot upgrade HTTP connection to WebSocket: %v", err)
 		return
