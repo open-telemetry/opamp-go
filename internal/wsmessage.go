@@ -51,6 +51,15 @@ func DecodeWSMessage(bytes []byte, msg proto.Message) error {
 // Note that github.com/coder/websocket closes the connection if ctx is done
 // before the write completes.
 func WriteWSMessage(ctx context.Context, conn *websocket.Conn, msg proto.Message, maxMessageSize int64) error {
+	return writeWSMessage(ctx, conn, msg, maxMessageSize, false)
+}
+
+// WriteFragmentedWSMessage allows control frames between fragments of a large message.
+func WriteFragmentedWSMessage(ctx context.Context, conn *websocket.Conn, msg proto.Message, maxMessageSize int64) error {
+	return writeWSMessage(ctx, conn, msg, maxMessageSize, true)
+}
+
+func writeWSMessage(ctx context.Context, conn *websocket.Conn, msg proto.Message, maxMessageSize int64, fragment bool) error {
 	// Encode header as a varint, then append the encoded message.
 	buf := binary.AppendUvarint(nil, wsMsgHeader)
 	buf, err := proto.MarshalOptions{}.MarshalAppend(buf, msg)
@@ -60,6 +69,27 @@ func WriteWSMessage(ctx context.Context, conn *websocket.Conn, msg proto.Message
 
 	if err := CheckSizeLimit(int64(len(buf)), maxMessageSize, "websocket message"); err != nil {
 		return err
+	}
+
+	const fragmentSize = 32 << 10
+	if fragment && len(buf) > fragmentSize {
+		writer, err := conn.Writer(ctx, websocket.MessageBinary)
+		if err != nil {
+			return fmt.Errorf("open message writer: %w", err)
+		}
+		for len(buf) > 0 {
+			size := min(len(buf), fragmentSize)
+			if _, err := writer.Write(buf[:size]); err != nil {
+				_ = conn.CloseNow()
+				return fmt.Errorf("write message fragment: %w", err)
+			}
+			buf = buf[size:]
+		}
+		if err := writer.Close(); err != nil {
+			_ = conn.CloseNow()
+			return fmt.Errorf("finish message: %w", err)
+		}
+		return nil
 	}
 
 	if err := conn.Write(ctx, websocket.MessageBinary, buf); err != nil {

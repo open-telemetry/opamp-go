@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/coder/websocket"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/open-telemetry/opamp-go/internal"
 	"github.com/open-telemetry/opamp-go/protobufs"
@@ -41,6 +42,7 @@ type wsConnection struct {
 	closed  atomic.Bool
 
 	maxMessageSize int64
+	fragmentWrites bool
 
 	// requiresNegotiation (server has a PayloadSigner) blocks Send until
 	// negotiated, i.e. until the first AgentToServer has been processed.
@@ -104,7 +106,7 @@ func (c *wsConnection) Send(ctx context.Context, message *protobufs.ServerToAgen
 	if state == nil || internal.IsHeartbeatServerToAgent(message) {
 		// Unsigned messages, including the heartbeat responses an attested
 		// connection MAY send unsigned, need no locking.
-		return internal.WriteWSMessage(writeCtx, c.wsConn, message, c.maxMessageSize)
+		return c.writeMessage(writeCtx, message)
 	}
 	if len(message.InstanceUid) == 0 {
 		return ErrInstanceUidRequired
@@ -120,11 +122,18 @@ func (c *wsConnection) Send(ctx context.Context, message *protobufs.ServerToAgen
 	if err != nil {
 		return err
 	}
-	if err := internal.WriteWSMessage(writeCtx, c.wsConn, env, c.maxMessageSize); err != nil {
+	if err := c.writeMessage(writeCtx, env); err != nil {
 		return err
 	}
 	state.markDelivered(env)
 	return nil
+}
+
+func (c *wsConnection) writeMessage(ctx context.Context, msg proto.Message) error {
+	if c.fragmentWrites {
+		return internal.WriteFragmentedWSMessage(ctx, c.wsConn, msg, c.maxMessageSize)
+	}
+	return internal.WriteWSMessage(ctx, c.wsConn, msg, c.maxMessageSize)
 }
 
 func (c *wsConnection) Disconnect() error {

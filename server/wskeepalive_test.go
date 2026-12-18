@@ -3,7 +3,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"io"
+	"math/rand"
+	"net"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -14,9 +18,108 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/open-telemetry/opamp-go/internal"
 	"github.com/open-telemetry/opamp-go/protobufs"
 	"github.com/open-telemetry/opamp-go/server/types"
 )
+
+func TestServerWebSocketKeepaliveInterleavesCompressedWrite(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	var slowWrites atomic.Bool
+	connected := make(chan types.Connection, 1)
+	settings := &StartSettings{
+		ListenEndpoint: listener.Addr().String(),
+		Listener: wsWriteTestListener{Listener: listener, write: func(conn net.Conn, p []byte) (int, error) {
+			if !slowWrites.Load() {
+				return conn.Write(p)
+			}
+			// A large frame keeps making progress for longer than the
+			// keepalive timeout at this rate.
+			written := 0
+			for len(p) > 0 {
+				size := min(len(p), 1024)
+				n, err := conn.Write(p[:size])
+				written += n
+				if err != nil {
+					return written, err
+				}
+				if n != size {
+					return written, io.ErrShortWrite
+				}
+				p = p[n:]
+				if len(p) > 0 {
+					time.Sleep(3 * time.Millisecond)
+				}
+			}
+			return written, nil
+		}},
+		Settings: Settings{
+			EnableCompression:     true,
+			WebSocketPingInterval: 100 * time.Millisecond,
+			WebSocketPongTimeout:  800 * time.Millisecond,
+			Callbacks: types.Callbacks{
+				OnConnecting: func(*http.Request) types.ConnectionResponse {
+					return types.ConnectionResponse{Accept: true, ConnectionCallbacks: types.ConnectionCallbacks{
+						OnConnected: func(_ context.Context, c types.Connection) { connected <- c },
+					}}
+				},
+			},
+		},
+	}
+	srv := startServer(t, settings)
+	t.Cleanup(func() { _ = srv.Stop(context.Background()) })
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	var pings atomic.Int32
+	conn, resp, err := websocket.Dial(ctx, "ws://"+settings.ListenEndpoint+settings.ListenPath, &websocket.DialOptions{
+		CompressionMode: websocket.CompressionNoContextTakeover,
+		OnPingReceived: func(context.Context, []byte) bool {
+			if slowWrites.Load() {
+				pings.Add(1)
+			}
+			return true
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.CloseNow() })
+	require.Contains(t, resp.Header.Get("Sec-WebSocket-Extensions"), "permessage-deflate")
+	conn.SetReadLimit(1 << 20)
+	var appConn types.Connection
+	select {
+	case appConn = <-connected:
+	case <-ctx.Done():
+		t.Fatal("server did not accept the WebSocket")
+	}
+
+	body := make([]byte, 512<<10)
+	_, _ = rand.New(rand.NewSource(1)).Read(body)
+	msg := &protobufs.ServerToAgent{
+		InstanceUid: testInstanceUid,
+		RemoteConfig: &protobufs.AgentRemoteConfig{Config: &protobufs.AgentConfigMap{
+			ConfigMap: map[string]*protobufs.AgentConfigObject{"config": {Body: body}},
+		}},
+	}
+	slowWrites.Store(true)
+	sent := make(chan error, 1)
+	go func() { sent <- appConn.Send(ctx, msg) }()
+	msgType, data, err := conn.Read(ctx)
+	require.NoError(t, err)
+	require.Equal(t, websocket.MessageBinary, msgType)
+	var response protobufs.ServerToAgent
+	require.NoError(t, internal.DecodeWSMessage(data, &response))
+	require.True(t, bytes.Equal(body, response.GetRemoteConfig().GetConfig().GetConfigMap()["config"].GetBody()), "incomplete config")
+	require.Positive(t, pings.Load(), "keepalive did not send a Ping during the compressed message")
+	select {
+	case err = <-sent:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("server did not finish writing")
+	}
+}
 
 func TestServerWebSocketSendsPings(t *testing.T) {
 	callback := types.Callbacks{
