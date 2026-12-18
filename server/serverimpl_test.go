@@ -184,10 +184,17 @@ func TestServerStopClosesWebSocketConnections(t *testing.T) {
 	defer conn.Close()
 	eventually(t, func() bool { return connected.Load() })
 
-	require.NoError(t, srv.Stop(context.Background()))
-
-	// Stop must not return before the connection is closed.
+	// The agent starts reading after Stop, so it cannot acknowledge the
+	// Close before the server's deadline. Stop must still finish.
+	ctx, cancel := context.WithTimeout(t.Context(), wsCloseFrameTimeout/2)
+	defer cancel()
+	require.NoError(t, srv.Stop(ctx))
 	assert.True(t, closed.Load())
+
+	readCtx, stopRead := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopRead()
+	_, _, err = conn.Read(readCtx)
+	assert.Equal(t, websocket.StatusGoingAway, websocket.CloseStatus(err), "got %v", err)
 }
 
 func TestServerStopClosesWebSocketConnectionsWhenContextDone(t *testing.T) {

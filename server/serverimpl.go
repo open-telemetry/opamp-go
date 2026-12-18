@@ -28,7 +28,7 @@ import (
 var errAlreadyStarted = errors.New("already started")
 
 const (
-	// wsCloseFrameTimeout bounds the close handshake during Stop.
+	// wsCloseFrameTimeout bounds the close frame write during Stop.
 	wsCloseFrameTimeout = time.Second
 	// defaultStoppedRetryAfter is used when Settings.StoppedRetryAfter is nil.
 	defaultStoppedRetryAfter = 30 * time.Second
@@ -40,6 +40,11 @@ const (
 	contentEncodingGzip   = "gzip"
 	contentTypeProtobuf   = "application/x-protobuf"
 )
+
+type wsServerTransport struct {
+	conn    net.Conn
+	control *internal.WSServerControlWriter
+}
 
 type server struct {
 	logger   types.Logger
@@ -63,7 +68,7 @@ type server struct {
 	// Open WebSocket connections. http.Server.Shutdown does not close hijacked
 	// connections, so Stop closes these and waits for their handlers to return.
 	wsConnsMu      sync.Mutex
-	wsConns        map[*websocket.Conn]net.Conn
+	wsConns        map[*websocket.Conn]wsServerTransport
 	wsConnsStopped bool
 	// Replaced when the server is attached again after Stop, so a Stop that
 	// timed out while waiting cannot see Add on the WaitGroup it waits on.
@@ -90,7 +95,7 @@ func New(logger types.Logger) *server {
 
 	return &server{
 		logger:    logger,
-		wsConns:   make(map[*websocket.Conn]net.Conn),
+		wsConns:   make(map[*websocket.Conn]wsServerTransport),
 		wsConnsWg: &sync.WaitGroup{},
 		gwPool: sync.Pool{
 			New: func() any {
@@ -242,7 +247,7 @@ func (s *server) closeWSConnections(ctx context.Context) error {
 	wg := s.wsConnsWg
 	s.wsConnsMu.Unlock()
 
-	// Close outside the lock and concurrently: each close handshake can
+	// Close outside the lock and concurrently: each close frame can
 	// block for up to wsCloseFrameTimeout on a slow peer, so a serial loop
 	// would delay Stop past ctx. Closes still pending when ctx expires
 	// finish in the background within wsCloseFrameTimeout.
@@ -264,12 +269,26 @@ func (s *server) closeWSConnections(ctx context.Context) error {
 	}
 }
 
-// closeWSConnection sends Going Away. Close also waits for the peer's reply,
-// so close the transport if either the write or the reply stalls.
-func closeWSConnection(conn *websocket.Conn, transport net.Conn) {
-	timer := time.AfterFunc(wsCloseFrameTimeout, func() { closeWSTransport(transport) })
-	defer timer.Stop()
-	_ = conn.Close(websocket.StatusGoingAway, "server stopping")
+// closeWSConnection sends Going Away and then closes the transport.
+func closeWSConnection(conn *websocket.Conn, transport wsServerTransport) {
+	// Release Coder's state and the compression verifier after closing the
+	// wire, even if an OpAMP connection callback is still running.
+	defer conn.CloseNow()
+	ctx, cancel := context.WithTimeout(context.Background(), wsCloseFrameTimeout)
+	defer cancel()
+	abort := context.AfterFunc(ctx, func() { closeWSTransport(transport.conn) })
+	defer abort()
+	if err := transport.control.SendClose(ctx, uint16(websocket.StatusGoingAway), "server stopping"); err != nil {
+		closeWSTransport(transport.conn)
+		return
+	}
+	// Preserve TLS close_notify on a successful write. The watchdog also
+	// bounds the transport close if the TLS alert cannot be written.
+	if err := transport.conn.Close(); err != nil {
+		// A concurrent TLS Close can report net.ErrClosed while its alert
+		// is still writing. Close the socket before disarming the timer.
+		closeWSTransport(transport.conn)
+	}
 }
 
 // stoppedRetryAfterHeader returns the Retry-After value for d, or "" if the
@@ -294,7 +313,7 @@ func (s *server) wsStopped() bool {
 // trackWSConnection registers conn so that Stop can close it. It returns nil
 // if the server is stopped, in which case the caller must close conn.
 // Otherwise the caller passes the returned WaitGroup to untrackWSConnection.
-func (s *server) trackWSConnection(conn *websocket.Conn, transport net.Conn) *sync.WaitGroup {
+func (s *server) trackWSConnection(conn *websocket.Conn, transport wsServerTransport) *sync.WaitGroup {
 	s.wsConnsMu.Lock()
 	defer s.wsConnsMu.Unlock()
 	if s.wsConnsStopped {
@@ -360,6 +379,7 @@ func (s *server) httpHandler(w http.ResponseWriter, req *http.Request) {
 		}
 		acceptWriter = hijackRecorder
 	}
+	control := hijackRecorder.EnableControlWrites(closeWSTransport)
 	opts := s.wsAcceptOptions
 	var keepalive *wsKeepalive
 	if interval := s.settings.WebSocketPingInterval; interval > 0 {
@@ -368,7 +388,7 @@ func (s *server) httpHandler(w http.ResponseWriter, req *http.Request) {
 			s.logger.Debugf(req.Context(), "WebSocketPongTimeout %v is below 2 * WebSocketPingInterval, using %v",
 				s.settings.WebSocketPongTimeout, timeout)
 		}
-		keepalive = &wsKeepalive{interval: interval, timeout: timeout, ping: hijackRecorder.EnablePings()}
+		keepalive = &wsKeepalive{interval: interval, timeout: timeout, ping: control.Ping}
 		optsWithKeepalive := *opts
 		setWSKeepaliveCallbacks(&optsWithKeepalive, keepalive.extendReadDeadline)
 		opts = &optsWithKeepalive
@@ -384,9 +404,10 @@ func (s *server) httpHandler(w http.ResponseWriter, req *http.Request) {
 		keepalive.conn = transport
 	}
 	// Stop can still run between the check above and here.
-	wg := s.trackWSConnection(conn, transport)
+	tracked := wsServerTransport{conn: transport, control: control}
+	wg := s.trackWSConnection(conn, tracked)
 	if wg == nil {
-		closeWSConnection(conn, transport)
+		closeWSConnection(conn, tracked)
 		return
 	}
 

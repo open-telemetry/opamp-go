@@ -1,10 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"io"
 	"net/http"
+	"runtime/pprof"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +19,60 @@ import (
 	"github.com/open-telemetry/opamp-go/protobufs"
 	"github.com/open-telemetry/opamp-go/server/types"
 )
+
+func TestServerStopCancelsPrefetchedCompressionDuringCallback(t *testing.T) {
+	inCallback := make(chan struct{})
+	released := make(chan struct{})
+	release := sync.OnceFunc(func() { close(released) })
+	notify := sync.OnceFunc(func() { close(inCallback) })
+	settings := &StartSettings{Settings: Settings{
+		EnableCompression: true,
+		Callbacks: types.Callbacks{
+			OnConnecting: func(*http.Request) types.ConnectionResponse {
+				return types.ConnectionResponse{Accept: true, ConnectionCallbacks: types.ConnectionCallbacks{
+					OnMessage: func(context.Context, types.Connection, *protobufs.AgentToServer) *protobufs.ServerToAgent {
+						notify()
+						<-released
+						return nil
+					},
+				}}
+			},
+		},
+	}}
+	srv := startServer(t, settings)
+	t.Cleanup(func() { _ = srv.Stop(context.Background()) })
+	conn, resp, err := dialClient(settings)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	t.Cleanup(release)
+	require.Contains(t, resp.Header.Get("Sec-WebSocket-Extensions"), "permessage-deflate")
+	message, err := proto.Marshal(&protobufs.AgentToServer{InstanceUid: testInstanceUid})
+	require.NoError(t, err)
+
+	// The first message reaches OnMessage. Its read also picks up the
+	// next frame and starts validating its incomplete DEFLATE block.
+	first := maskedDeflateTestFrame(t, 0x82, message)
+	next := maskedDeflateTestFrame(t, 0x42, []byte{0})
+	_, err = conn.netConn.Write(append(first, next...))
+	require.NoError(t, err)
+	select {
+	case <-inCallback:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not deliver the first message")
+	}
+
+	activeWorkers := func() bool {
+		var stacks bytes.Buffer
+		_ = pprof.Lookup("goroutine").WriteTo(&stacks, 2)
+		return bytes.Contains(stacks.Bytes(), []byte("/internal.newWSDeflateCheck.func"))
+	}
+	require.Eventually(t, activeWorkers, time.Second, 5*time.Millisecond, "server did not start validating the prefetched frame")
+	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, srv.Stop(ctx), context.DeadlineExceeded)
+	require.Eventually(t, func() bool { return !activeWorkers() }, 2*time.Second, 20*time.Millisecond,
+		"closing the connection must release the compression workers while OnMessage is blocked")
+}
 
 func TestServerRejectsTruncatedDeflateMessage(t *testing.T) {
 	valid := agentTestDeflate(t, 1, false)
