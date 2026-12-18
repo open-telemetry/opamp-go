@@ -23,7 +23,24 @@ import (
 	"github.com/open-telemetry/opamp-go/server/types"
 )
 
-func TestServerWebSocketKeepaliveInterleavesCompressedWrite(t *testing.T) {
+func TestServerWebSocketKeepaliveInterleavesLargeWrite(t *testing.T) {
+	for _, mode := range []struct {
+		name              string
+		serverCompression bool
+		agentCompression  websocket.CompressionMode
+	}{
+		{"negotiated", true, websocket.CompressionNoContextTakeover},
+		{"disabled_by_server", false, websocket.CompressionNoContextTakeover},
+		{"declined_by_agent", true, websocket.CompressionDisabled},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			testKeepaliveInterleavesLargeWrite(t, mode.serverCompression, mode.agentCompression)
+		})
+	}
+}
+
+func testKeepaliveInterleavesLargeWrite(t *testing.T, serverCompression bool, agentCompression websocket.CompressionMode) {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = listener.Close() })
@@ -57,7 +74,7 @@ func TestServerWebSocketKeepaliveInterleavesCompressedWrite(t *testing.T) {
 			return written, nil
 		}},
 		Settings: Settings{
-			EnableCompression:     true,
+			EnableCompression:     serverCompression,
 			WebSocketPingInterval: 100 * time.Millisecond,
 			WebSocketPongTimeout:  800 * time.Millisecond,
 			Callbacks: types.Callbacks{
@@ -76,7 +93,7 @@ func TestServerWebSocketKeepaliveInterleavesCompressedWrite(t *testing.T) {
 
 	var pings atomic.Int32
 	conn, resp, err := websocket.Dial(ctx, "ws://"+settings.ListenEndpoint+settings.ListenPath, &websocket.DialOptions{
-		CompressionMode: websocket.CompressionNoContextTakeover,
+		CompressionMode: agentCompression,
 		OnPingReceived: func(context.Context, []byte) bool {
 			if slowWrites.Load() {
 				pings.Add(1)
@@ -86,7 +103,12 @@ func TestServerWebSocketKeepaliveInterleavesCompressedWrite(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.CloseNow() })
-	require.Contains(t, resp.Header.Get("Sec-WebSocket-Extensions"), "permessage-deflate")
+	extensions := resp.Header.Get("Sec-WebSocket-Extensions")
+	if serverCompression && agentCompression != websocket.CompressionDisabled {
+		require.Contains(t, extensions, "permessage-deflate")
+	} else {
+		require.Empty(t, extensions)
+	}
 	conn.SetReadLimit(1 << 20)
 	var appConn types.Connection
 	select {
@@ -112,7 +134,7 @@ func TestServerWebSocketKeepaliveInterleavesCompressedWrite(t *testing.T) {
 	var response protobufs.ServerToAgent
 	require.NoError(t, internal.DecodeWSMessage(data, &response))
 	require.True(t, bytes.Equal(body, response.GetRemoteConfig().GetConfig().GetConfigMap()["config"].GetBody()), "incomplete config")
-	require.Positive(t, pings.Load(), "keepalive did not send a Ping during the compressed message")
+	require.Positive(t, pings.Load(), "keepalive did not send a Ping during the message")
 	select {
 	case err = <-sent:
 		require.NoError(t, err)

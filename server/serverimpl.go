@@ -429,9 +429,9 @@ func wsCompressionMode(enableCompression bool) websocket.CompressionMode {
 func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Conn, netConn net.Conn, checkCompression func(uint64) error, keepalive *wsKeepalive, connectionCallbacks *serverTypes.ConnectionCallbacks) {
 	wsConn.SetReadLimit(internal.WSReadLimit(s.settings.MaxMessageSize))
 	agentConn := newWSConnection(wsConn, netConn, s.settings.MaxMessageSize, s.settings.PayloadSigner != nil)
-	// Coder's Write compresses the whole message into a single frame.
-	// Streaming it gives keepalive Pings room between the fragments.
-	agentConn.fragmentWrites = keepalive != nil && checkCompression != nil
+	// Coder's Write sends the entire message in one frame. Streaming large
+	// messages lets keepalive Pings go out between data frames.
+	agentConn.fragmentWrites = keepalive != nil
 
 	defer func() {
 		// Close the connection when all is done.
