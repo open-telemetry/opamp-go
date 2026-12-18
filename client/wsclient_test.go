@@ -1,7 +1,11 @@
 package client
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -15,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -157,8 +161,7 @@ func TestWSClientStartWithHeartbeatInterval(t *testing.T) {
 func TestWSClientResponseMessageSizeLimit(t *testing.T) {
 	serverConnCh := make(chan *websocket.Conn, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		upgrader := websocket.Upgrader{}
-		conn, err := upgrader.Upgrade(w, r, nil)
+		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			t.Errorf("upgrade failed: %v", err)
 			return
@@ -172,7 +175,7 @@ func TestWSClientResponseMessageSizeLimit(t *testing.T) {
 	u.Scheme = "ws"
 
 	client := NewWebSocket(nil)
-	client.dialer = *websocket.DefaultDialer
+	client.dialOptions = wsDialOptions{}
 	client.url = u
 	client.getHeader = func() http.Header { return nil }
 	client.maxMessageSize = 1
@@ -180,15 +183,16 @@ func TestWSClientResponseMessageSizeLimit(t *testing.T) {
 
 	_, err = client.tryConnectOnce(context.Background())
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = client.conn.Close() })
+	t.Cleanup(func() { _ = client.conn.CloseNow() })
 
 	serverConn := <-serverConnCh
-	t.Cleanup(func() { _ = serverConn.Close() })
+	t.Cleanup(func() { _ = serverConn.CloseNow() })
 
-	require.NoError(t, serverConn.WriteMessage(websocket.BinaryMessage, []byte("xx")))
-	_ = client.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-	_, _, err = client.conn.ReadMessage()
-	assert.ErrorContains(t, err, "read limit")
+	require.NoError(t, serverConn.Write(context.Background(), websocket.MessageBinary, []byte("xx")))
+	readCtx, cancelRead := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelRead()
+	_, _, err = client.conn.Read(readCtx)
+	assert.ErrorIs(t, err, websocket.ErrMessageTooBig)
 }
 
 func TestDisconnectWSByServer(t *testing.T) {
@@ -223,7 +227,7 @@ func TestDisconnectWSByServer(t *testing.T) {
 
 	// Close the Server and forcefully disconnect.
 	srv.Close()
-	_ = conn.Load().(*websocket.Conn).Close()
+	_ = conn.Load().(*websocket.Conn).CloseNow()
 
 	// The client must retry and must fail now.
 	eventually(t, func() bool { return connectErr.Load() != nil })
@@ -466,7 +470,7 @@ func TestRedirectWS(t *testing.T) {
 						atomic.StoreInt64(&connected, 1)
 					},
 					OnConnectFailed: func(ctx context.Context, err error) {
-						if err != websocket.ErrBadHandshake {
+						if !isBadHandshakeError(err) {
 							connectErr.Store(err)
 						}
 					},
@@ -531,7 +535,7 @@ func TestRedirectWSFollowChain(t *testing.T) {
 				atomic.StoreInt64(&connected, 1)
 			},
 			OnConnectFailed: func(ctx context.Context, err error) {
-				if err != websocket.ErrBadHandshake {
+				if !isBadHandshakeError(err) {
 					connectErr.Store(err)
 				}
 			},
@@ -567,17 +571,20 @@ func TestHandlesStopBeforeStart(t *testing.T) {
 
 func TestPerformsClosingHandshake(t *testing.T) {
 	srv := internal.StartMockServer(t)
-	var wsConn *websocket.Conn
 	connected := make(chan struct{})
-	closed := make(chan struct{})
-	acked := make(chan struct{})
+	closeErr := make(chan error, 1)
 
-	srv.SetOnWSConnect(func(conn *websocket.Conn) {
-		wsConn = conn
+	srv.SetOnWSConnect(func(*websocket.Conn) {
 		connected <- struct{}{}
+	})
+	srv.SetOnWSClosed(func(err error) {
+		closeErr <- err
 	})
 
 	client := NewWebSocket(nil)
+	// Stop only returns quickly if the client receives the close message the
+	// Server sends back; otherwise it waits for this timeout.
+	client.connShutdownTimeout = 10 * time.Second
 	startClient(t, types.StartSettings{
 		OpAMPServerURL: srv.GetHTTPTestServer().URL,
 	}, client)
@@ -595,47 +602,37 @@ func TestPerformsClosingHandshake(t *testing.T) {
 		return conn != nil
 	})
 
-	{
-		defhandler := client.conn.CloseHandler()
-		client.conn.SetCloseHandler(func(code int, msg string) error {
-			close(acked)
-			return defhandler(code, msg)
-		})
-	}
-
-	defHandler := wsConn.CloseHandler()
-
-	wsConn.SetCloseHandler(func(code int, _ string) error {
-		require.Equal(t, websocket.CloseNormalClosure, code, "Client sent non-normal closing code")
-
-		err := defHandler(code, "")
-		closed <- struct{}{}
-		return err
-	})
-
-	client.Stop(context.Background())
+	start := time.Now()
+	require.NoError(t, client.Stop(context.Background()))
 
 	select {
-	case <-closed:
-		select {
-		case <-acked:
-		case <-time.After(2 * time.Second):
-			require.Fail(t, "Close connection without waiting for a close message from server")
-		}
+	case err := <-closeErr:
+		require.Equal(t, websocket.StatusNormalClosure, websocket.CloseStatus(err), "Client sent non-normal closing code")
 	case <-time.After(2 * time.Second):
 		require.Fail(t, "Connection never closed")
 	}
+	assert.Less(t, time.Since(start), 2*time.Second, "Close connection without waiting for a close message from server")
 }
 
 func TestHandlesSlowCloseMessageFromServer(t *testing.T) {
 	srv := internal.StartMockServer(t)
-	var wsConn *websocket.Conn
 	connected := make(chan struct{})
-	closed := make(chan struct{})
+	closeErr := make(chan error, 1)
 
-	srv.SetOnWSConnect(func(conn *websocket.Conn) {
-		wsConn = conn
+	srv.SetOnWSConnect(func(*websocket.Conn) {
 		connected <- struct{}{}
+	})
+	srv.SetOnMessage(func(msg *protobufs.AgentToServer) *protobufs.ServerToAgent {
+		if msg.AgentDisconnect != nil {
+			// The client's close message follows this message: delay reading
+			// it, and so sending the close message back, beyond the client's
+			// shutdown timeout.
+			time.Sleep(200 * time.Millisecond)
+		}
+		return nil
+	})
+	srv.SetOnWSClosed(func(err error) {
+		closeErr <- err
 	})
 
 	client := NewWebSocket(nil)
@@ -657,21 +654,11 @@ func TestHandlesSlowCloseMessageFromServer(t *testing.T) {
 		return conn != nil
 	}, 2*time.Second, 250*time.Millisecond)
 
-	defHandler := wsConn.CloseHandler()
-
-	wsConn.SetCloseHandler(func(code int, _ string) error {
-		require.Equal(t, websocket.CloseNormalClosure, code, "Client sent non-normal closing code")
-
-		time.Sleep(200 * time.Millisecond)
-		err := defHandler(code, "")
-		closed <- struct{}{}
-		return err
-	})
-
 	client.Stop(context.Background())
 
 	select {
-	case <-closed:
+	case err := <-closeErr:
+		require.Equal(t, websocket.StatusNormalClosure, websocket.CloseStatus(err), "Client sent non-normal closing code")
 	case <-time.After(1 * time.Second):
 		require.Fail(t, "Connection never closed")
 	}
@@ -709,13 +696,21 @@ func TestWSClientStopSendAgentDisconnectMessage(t *testing.T) {
 
 func TestHandlesNoCloseMessageFromServer(t *testing.T) {
 	srv := internal.StartMockServer(t)
-	var wsConn *websocket.Conn
 	connected := make(chan struct{})
 	closed := make(chan struct{})
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
 
-	srv.SetOnWSConnect(func(conn *websocket.Conn) {
-		wsConn = conn
+	srv.SetOnWSConnect(func(*websocket.Conn) {
 		connected <- struct{}{}
+	})
+	srv.SetOnMessage(func(msg *protobufs.AgentToServer) *protobufs.ServerToAgent {
+		if msg.AgentDisconnect != nil {
+			// Never read the client's close message that follows, so never
+			// send a close message back.
+			<-release
+		}
+		return nil
 	})
 
 	client := NewWebSocket(nil)
@@ -736,11 +731,6 @@ func TestHandlesNoCloseMessageFromServer(t *testing.T) {
 		client.connMutex.RUnlock()
 		return conn != nil
 	}, 2*time.Second, 250*time.Millisecond)
-
-	wsConn.SetCloseHandler(func(code int, _ string) error {
-		// Don't send close message
-		return nil
-	})
 
 	go func() {
 		client.Stop(context.Background())
@@ -784,12 +774,7 @@ func TestHandlesConnectionError(t *testing.T) {
 
 	// Write an invalid message to the connection. The client
 	// will take this as an error and reconnect to the server.
-	writer, err := wsConn.NextWriter(websocket.BinaryMessage)
-	require.NoError(t, err)
-	n, err := writer.Write([]byte{99, 1, 2, 3, 4, 5})
-	require.NoError(t, err)
-	require.Equal(t, 6, n)
-	err = writer.Close()
+	err := wsConn.Write(context.Background(), websocket.MessageBinary, []byte{99, 1, 2, 3, 4, 5})
 	require.NoError(t, err)
 
 	select {
@@ -963,11 +948,7 @@ func TestReconnectDoesNotSendFirstMessage(t *testing.T) {
 
 		// Force disconnect by sending invalid data to the client.
 		wsConn := serverConn.Load()
-		writer, err := wsConn.NextWriter(websocket.BinaryMessage)
-		require.NoError(t, err)
-		_, err = writer.Write([]byte{99, 1, 2, 3, 4, 5})
-		require.NoError(t, err)
-		require.NoError(t, writer.Close())
+		require.NoError(t, wsConn.Write(context.Background(), websocket.MessageBinary, []byte{99, 1, 2, 3, 4, 5}))
 
 		// Wait for reconnect.
 		select {
@@ -987,7 +968,7 @@ func TestReconnectDoesNotSendFirstMessage(t *testing.T) {
 			require.Fail(t, "Timed out waiting for reconnect message")
 		}
 
-		err = client.Stop(context.Background())
+		err := client.Stop(context.Background())
 		assert.NoError(t, err)
 	})
 
@@ -1045,11 +1026,7 @@ func TestReconnectDoesNotSendFirstMessage(t *testing.T) {
 
 		// Force disconnect by sending invalid data to the client.
 		wsConn := serverConn.Load()
-		writer, err := wsConn.NextWriter(websocket.BinaryMessage)
-		require.NoError(t, err)
-		_, err = writer.Write([]byte{99, 1, 2, 3, 4, 5})
-		require.NoError(t, err)
-		require.NoError(t, writer.Close())
+		require.NoError(t, wsConn.Write(context.Background(), websocket.MessageBinary, []byte{99, 1, 2, 3, 4, 5}))
 
 		// Wait for reconnect without queuing any updates.
 		select {
@@ -1071,7 +1048,7 @@ func TestReconnectDoesNotSendFirstMessage(t *testing.T) {
 			require.Fail(t, "Timed out waiting for health message after reconnect")
 		}
 
-		err = client.Stop(context.Background())
+		err := client.Stop(context.Background())
 		assert.NoError(t, err)
 	})
 }
@@ -1123,7 +1100,7 @@ func TestWSClientUseProxy(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			client := &wsClient{
-				dialer: websocket.Dialer{},
+				transport: &http.Transport{},
 			}
 			err := client.useProxy(tc.url, nil, nil)
 			if tc.err != nil {
@@ -1135,10 +1112,26 @@ func TestWSClientUseProxy(t *testing.T) {
 	}
 }
 
-func TestWSClientUseHTTPProxy(t *testing.T) {
-	var connected atomic.Bool
-	// HTTPS Connect proxy, no auth required
-	proxyServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+// startConnectProxy starts an HTTP proxy that only allows CONNECT. connected
+// is set when a client tunnels through it.
+func startConnectProxy(t *testing.T) (proxyServer *httptest.Server, connected *atomic.Bool) {
+	connected = new(atomic.Bool)
+	proxyServer = httptest.NewServer(connectProxyHandler(t, connected))
+	t.Cleanup(proxyServer.Close)
+	return proxyServer, connected
+}
+
+// startTLSConnectProxy is startConnectProxy for an HTTPS proxy.
+func startTLSConnectProxy(t *testing.T) (proxyServer *httptest.Server, connected *atomic.Bool) {
+	connected = new(atomic.Bool)
+	proxyServer = httptest.NewTLSServer(connectProxyHandler(t, connected))
+	t.Cleanup(proxyServer.Close)
+	return proxyServer, connected
+}
+
+// connectProxyHandler handles CONNECT requests, without auth.
+func connectProxyHandler(t *testing.T, connected *atomic.Bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		t.Logf("Request: %+v", req)
 		if req.Method != http.MethodConnect {
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -1180,8 +1173,11 @@ func TestWSClientUseHTTPProxy(t *testing.T) {
 			assert.NoError(t, err, "proxy encountered an error copying to client")
 		}()
 		wg.Wait()
-	}))
-	t.Cleanup(proxyServer.Close)
+	})
+}
+
+func TestWSClientUseHTTPProxy(t *testing.T) {
+	proxyServer, connected := startConnectProxy(t)
 	t.Logf("Proxy server: %s", proxyServer.URL)
 
 	var serverConnected atomic.Bool
@@ -1239,7 +1235,7 @@ func TestWSClientBackoffPolicyDuringReconnect(t *testing.T) {
 	callsAfterConnect := policy.calls.Load()
 
 	// Drop the server-side connection to trigger a client reconnect.
-	serverConn.Load().(*websocket.Conn).Close()
+	serverConn.Load().(*websocket.Conn).CloseNow()
 
 	// The client must call the policy again during its reconnection attempt.
 	eventually(t, func() bool {
@@ -1289,7 +1285,7 @@ func TestWSClientBackoffPolicyFuncFreshPerConnect(t *testing.T) {
 	require.GreaterOrEqual(t, firstCount, 1, "func must be invoked for the initial connect")
 
 	// Drop the server-side connection to trigger a client reconnect.
-	serverConn.Load().(*websocket.Conn).Close()
+	serverConn.Load().(*websocket.Conn).CloseNow()
 
 	// The reconnect must invoke the func again, producing a new policy.
 	eventually(t, func() bool {
@@ -1371,13 +1367,11 @@ func TestWSClientUnavailable(t *testing.T) {
 					reconnectedAt.Store(&now)
 				}
 			})
-			srv.SetOnWSConnect(func(conn *websocket.Conn) {
-				handleClose := conn.CloseHandler()
-				conn.SetCloseHandler(func(code int, text string) error {
+			srv.SetOnWSClosed(func(err error) {
+				if websocket.CloseStatus(err) != -1 {
 					now := time.Now()
 					closedAt.CompareAndSwap(nil, &now)
-					return handleClose(code, text)
-				})
+				}
 			})
 			srv.SetOnMessage(func(msg *protobufs.AgentToServer) *protobufs.ServerToAgent {
 				if msg.GetAgentDisconnect() != nil {
@@ -1424,5 +1418,374 @@ func TestWSClientUnavailable(t *testing.T) {
 			require.NotNil(t, reconnected)
 			assert.GreaterOrEqual(t, reconnected.Sub(*closed), tt.delay)
 		})
+	}
+}
+
+// isBadHandshakeError reports whether err is the error returned when the
+// Server does not upgrade the connection to a WebSocket.
+func isBadHandshakeError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "expected handshake response status code 101")
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestWSTransportIgnoresDefaultTransport(t *testing.T) {
+	orig := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = orig })
+
+	t.Run("not an *http.Transport", func(t *testing.T) {
+		// Instrumentation libraries commonly wrap the default transport.
+		http.DefaultTransport = roundTripperFunc(orig.RoundTrip)
+		require.NotPanics(t, func() { newWSTransport() })
+	})
+
+	t.Run("custom dial hooks", func(t *testing.T) {
+		dialTLS := func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("must not be used")
+		}
+		http.DefaultTransport = &http.Transport{DialTLSContext: dialTLS}
+		tr := newWSTransport()
+		assert.Nil(t, tr.DialTLSContext)
+		assert.NotNil(t, tr.DialContext)
+	})
+}
+
+func TestWSClientBoundsDialAndTLSHandshake(t *testing.T) {
+	srv := internal.StartMockServer(t)
+
+	deadlines := make(chan time.Time, 1)
+	client := NewWebSocket(nil)
+	settings := types.StartSettings{
+		OpAMPServerURL: "ws://" + srv.Endpoint,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			deadline, ok := ctx.Deadline()
+			if !ok {
+				deadline = time.Time{}
+			}
+			select {
+			case deadlines <- deadline:
+			default:
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		},
+	}
+	prepareClient(t, &settings, client)
+	start := time.Now()
+	require.NoError(t, client.Start(context.Background(), settings))
+	t.Cleanup(func() { _ = client.Stop(context.Background()) })
+
+	select {
+	case deadline := <-deadlines:
+		require.False(t, deadline.IsZero(), "the dial context has no deadline")
+		assert.WithinRange(t, deadline, start, time.Now().Add(defaultHandshakeTimeout))
+	case <-time.After(5 * time.Second):
+		t.Fatal("DialContext was not called")
+	}
+	assert.Equal(t, defaultHandshakeTimeout, client.transport.TLSHandshakeTimeout)
+}
+
+func TestWSClientUsesEnvironmentProxyThroughConnect(t *testing.T) {
+	for _, useProxy := range []bool{true, false} {
+		t.Run(fmt.Sprintf("proxy selected=%v", useProxy), func(t *testing.T) {
+			proxyServer, connected := startConnectProxy(t)
+			proxyURL, err := url.Parse(proxyServer.URL)
+			require.NoError(t, err)
+
+			var serverConnected atomic.Bool
+			srv := internal.StartMockServer(t)
+			t.Cleanup(srv.Close)
+			srv.SetOnMessage(func(*protobufs.AgentToServer) *protobufs.ServerToAgent {
+				serverConnected.Store(true)
+				return nil
+			})
+
+			client := NewWebSocket(nil)
+			var proxiedURL atomic.Pointer[url.URL]
+			client.proxyFromEnvironment = func(req *http.Request) (*url.URL, error) {
+				proxiedURL.Store(req.URL)
+				if !useProxy && req.URL.Host == srv.Endpoint {
+					return nil, nil // e.g. NO_PROXY matches the host and port.
+				}
+				return proxyURL, nil
+			}
+			startClient(t, types.StartSettings{OpAMPServerURL: "ws://" + srv.Endpoint}, client)
+
+			assert.Eventually(t, serverConnected.Load, 3*time.Second, 10*time.Millisecond, "WS client did not connect to server")
+			assert.Equal(t, useProxy, connected.Load(), "CONNECT tunnel used")
+			// The proxy is selected for the URL of the opening handshake.
+			require.NotNil(t, proxiedURL.Load())
+			assert.Equal(t, "http", proxiedURL.Load().Scheme)
+			assert.Equal(t, srv.Endpoint, proxiedURL.Load().Host)
+			require.NoError(t, client.Stop(context.Background()))
+		})
+	}
+}
+
+func TestWSClientHostHeaderOverride(t *testing.T) {
+	tests := []struct {
+		name     string
+		settings func(*types.StartSettings)
+		wantHost func(endpoint string) string
+	}{{
+		name:     "no override",
+		settings: func(*types.StartSettings) {},
+		wantHost: func(endpoint string) string { return endpoint },
+	}, {
+		name: "Header",
+		settings: func(s *types.StartSettings) {
+			s.Header = http.Header{"Host": []string{"opamp.example.com"}}
+		},
+		wantHost: func(string) string { return "opamp.example.com" },
+	}, {
+		name: "HeaderFunc",
+		settings: func(s *types.StartSettings) {
+			s.HeaderFunc = func(h http.Header) http.Header {
+				h.Set("Host", "func.example.com")
+				return h
+			}
+		},
+		wantHost: func(string) string { return "func.example.com" },
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := internal.StartMockServer(t)
+			t.Cleanup(srv.Close)
+			hosts := make(chan string, 1)
+			srv.SetOnConnect(func(r *http.Request) {
+				select {
+				case hosts <- r.Host:
+				default:
+				}
+			})
+
+			settings := types.StartSettings{OpAMPServerURL: "ws://" + srv.Endpoint}
+			tt.settings(&settings)
+			client := NewWebSocket(nil)
+			startClient(t, settings, client)
+			t.Cleanup(func() { _ = client.Stop(context.Background()) })
+
+			select {
+			case host := <-hosts:
+				assert.Equal(t, tt.wantHost(srv.Endpoint), host)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the client did not connect")
+			}
+		})
+	}
+}
+
+func TestProxyConnectDialDeadline(t *testing.T) {
+	t.Run("unresponsive proxy", func(t *testing.T) {
+		// A proxy that accepts connections but never answers CONNECT.
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				t.Cleanup(func() { _ = conn.Close() })
+			}
+		}()
+
+		proxyDial, err := newProxyConnectDial(&url.URL{Scheme: "http", Host: ln.Addr().String()}, (&net.Dialer{}).DialContext)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			conn, err := proxyDial(ctx, "tcp", "opamp.example.com:80")
+			if conn != nil {
+				_ = conn.Close()
+			}
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			assert.Error(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("the dial did not give up at the context's deadline")
+		}
+	})
+
+	t.Run("deadline cleared after CONNECT", func(t *testing.T) {
+		// An echo server reached through the tunnel.
+		echo, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = echo.Close() })
+		go func() {
+			conn, err := echo.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = io.Copy(conn, conn)
+		}()
+		proxyServer, connected := startConnectProxy(t)
+		proxyURL, err := url.Parse(proxyServer.URL)
+		require.NoError(t, err)
+
+		proxyDial, err := newProxyConnectDial(proxyURL, (&net.Dialer{}).DialContext)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		conn, err := proxyDial(ctx, "tcp", echo.Addr().String())
+		require.NoError(t, err)
+		defer conn.Close()
+		assert.True(t, connected.Load())
+
+		// Past the dial deadline, the tunnel still works.
+		time.Sleep(200 * time.Millisecond)
+		_, err = conn.Write([]byte("ping"))
+		require.NoError(t, err)
+		got := make([]byte, 4)
+		_, err = io.ReadFull(conn, got)
+		require.NoError(t, err)
+		assert.Equal(t, "ping", string(got))
+	})
+}
+
+func TestDefaultProxyCredentials(t *testing.T) {
+	tests := []struct {
+		userinfo *url.Userinfo
+		want     string // decoded credentials, "" for no Proxy-Authorization
+		explicit bool
+	}{
+		{nil, "", false},
+		{url.User("user"), "", false},
+		{url.UserPassword("user", "secret"), "user:secret", false},
+		{url.UserPassword("token", ""), "token:", false},
+		{url.UserPassword("", "secret"), ":secret", false},
+		{url.UserPassword("token", ""), "token:", true},
+	}
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("explicit=%t/%v", tt.explicit, tt.userinfo), func(t *testing.T) {
+			// A proxy that records the CONNECT request and accepts it.
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = ln.Close() })
+			headers := make(chan http.Header, 1)
+			go func() {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				req, err := http.ReadRequest(bufio.NewReader(conn))
+				if err != nil {
+					return
+				}
+				headers <- req.Header
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection established\r\n\r\n")
+			}()
+
+			proxyURL := &url.URL{Scheme: "http", User: tt.userinfo, Host: ln.Addr().String()}
+			var proxyDial dialContextFunc
+			if tt.explicit {
+				client := &wsClient{transport: newWSTransport()}
+				require.NoError(t, client.useProxy(proxyURL.String(), nil, nil))
+				proxyDial = client.transport.DialContext
+			} else {
+				proxyDial, err = newDefaultProxyDial(proxyURL, (&net.Dialer{}).DialContext)
+				require.NoError(t, err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			conn, err := proxyDial(ctx, "tcp", "opamp.example.com:80")
+			require.NoError(t, err)
+			_ = conn.Close()
+
+			auth := (<-headers).Values("Proxy-Authorization")
+			if tt.want == "" {
+				assert.Empty(t, auth)
+				return
+			}
+			require.Len(t, auth, 1)
+			assert.Equal(t, "Basic "+base64.StdEncoding.EncodeToString([]byte(tt.want)), auth[0])
+		})
+	}
+}
+
+func TestExplicitHTTPSProxyUsesTLSConfig(t *testing.T) {
+	echo, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = echo.Close() })
+	go func() {
+		conn, err := echo.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.Copy(conn, conn)
+	}()
+	proxyServer, connected := startTLSConnectProxy(t)
+
+	certPool := x509.NewCertPool()
+	certPool.AddCert(proxyServer.Certificate())
+	client := &wsClient{transport: newWSTransport()}
+	headers := http.Header{"X-Proxy-Header": {"value"}}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	proxyURL, err := url.Parse(proxyServer.URL)
+	require.NoError(t, err)
+
+	require.NoError(t, client.useProxy(proxyServer.URL, headers, &tls.Config{RootCAs: certPool}))
+	_, err = client.transport.DialContext(ctx, "tcp", echo.Addr().String())
+	require.ErrorContains(t, err, "ServerName")
+	assert.False(t, connected.Load())
+
+	require.NoError(t, client.useProxy(proxyServer.URL, headers, &tls.Config{
+		RootCAs:    certPool,
+		ServerName: proxyURL.Hostname(),
+	}))
+	conn, err := client.transport.DialContext(ctx, "tcp", echo.Addr().String())
+	require.NoError(t, err)
+	defer conn.Close()
+	assert.True(t, connected.Load())
+}
+
+// When the receiver stops first, the client must still send a close message
+// before closing the connection.
+func TestWSClientSendsCloseMessageWhenReceiverStops(t *testing.T) {
+	closeErr := make(chan error, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		if _, _, err := conn.Read(r.Context()); err != nil {
+			return
+		}
+		// A text message stops the client's receiver.
+		if err := conn.Write(r.Context(), websocket.MessageText, []byte("not OpAMP")); err != nil {
+			return
+		}
+		for {
+			if _, _, err := conn.Read(r.Context()); err != nil {
+				closeErr <- err
+				return
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := NewWebSocket(nil)
+	t.Cleanup(func() { _ = client.Stop(context.Background()) })
+	require.NoError(t, client.SetAgentDescription(createAgentDescr()))
+	require.NoError(t, client.Start(context.Background(), types.StartSettings{
+		OpAMPServerURL: "ws" + strings.TrimPrefix(srv.URL, "http"),
+		InstanceUid:    genNewInstanceUid(t),
+	}))
+
+	select {
+	case err := <-closeErr:
+		assert.Equal(t, websocket.StatusNormalClosure, websocket.CloseStatus(err), "%v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the connection was not closed")
 	}
 }

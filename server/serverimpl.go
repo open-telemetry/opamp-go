@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -15,7 +16,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/open-telemetry/opamp-go/client/types"
@@ -40,12 +41,17 @@ const (
 	contentTypeProtobuf   = "application/x-protobuf"
 )
 
+type wsServerTransport struct {
+	conn    net.Conn
+	control *internal.WSServerControlWriter
+}
+
 type server struct {
 	logger   types.Logger
 	settings Settings
 
-	// Upgrader to use to upgrade HTTP to WebSocket.
-	wsUpgrader websocket.Upgrader
+	// Options to use to upgrade HTTP to WebSocket.
+	wsAcceptOptions *websocket.AcceptOptions
 
 	// The listening HTTP Server after successful Start() call. Nil if Start()
 	// is not called or was not successful.
@@ -62,7 +68,7 @@ type server struct {
 	// Open WebSocket connections. http.Server.Shutdown does not close hijacked
 	// connections, so Stop closes these and waits for their handlers to return.
 	wsConnsMu      sync.Mutex
-	wsConns        map[*websocket.Conn]struct{}
+	wsConns        map[*websocket.Conn]wsServerTransport
 	wsConnsStopped bool
 	// Replaced when the server is attached again after Stop, so a Stop that
 	// timed out while waiting cannot see Add on the WaitGroup it waits on.
@@ -89,7 +95,7 @@ func New(logger types.Logger) *server {
 
 	return &server{
 		logger:    logger,
-		wsConns:   map[*websocket.Conn]struct{}{},
+		wsConns:   make(map[*websocket.Conn]wsServerTransport),
 		wsConnsWg: &sync.WaitGroup{},
 		gwPool: sync.Pool{
 			New: func() any {
@@ -103,8 +109,8 @@ func (s *server) Attach(settings Settings) (HTTPHandlerFunc, ConnContext, error)
 	s.settings = settings
 	s.settings.MaxMessageSize = internal.ResolveMaxMessageSize(settings.MaxMessageSize)
 	s.settings.Callbacks.SetDefaults()
-	s.wsUpgrader = websocket.Upgrader{
-		EnableCompression: settings.EnableCompression,
+	s.wsAcceptOptions = &websocket.AcceptOptions{
+		CompressionMode: wsCompressionMode(settings.EnableCompression),
 	}
 	s.wsConnsMu.Lock()
 	if s.wsConnsStopped {
@@ -237,19 +243,16 @@ func (s *server) Stop(ctx context.Context) error {
 func (s *server) closeWSConnections(ctx context.Context) error {
 	s.wsConnsMu.Lock()
 	s.wsConnsStopped = true
-	conns := make([]*websocket.Conn, 0, len(s.wsConns))
-	for conn := range s.wsConns {
-		conns = append(conns, conn)
-	}
+	conns := maps.Clone(s.wsConns)
 	wg := s.wsConnsWg
 	s.wsConnsMu.Unlock()
 
-	// Close outside the lock and concurrently: each close frame write can
+	// Close outside the lock and concurrently: each close frame can
 	// block for up to wsCloseFrameTimeout on a slow peer, so a serial loop
 	// would delay Stop past ctx. Closes still pending when ctx expires
 	// finish in the background within wsCloseFrameTimeout.
-	for _, conn := range conns {
-		go closeWSConnection(conn)
+	for conn, transport := range conns {
+		go closeWSConnection(conn, transport)
 	}
 
 	// If ctx expires first, this goroutine exits once the handlers return.
@@ -266,13 +269,26 @@ func (s *server) closeWSConnections(ctx context.Context) error {
 	}
 }
 
-// closeWSConnection sends a close frame so the agent sees a normal close
-// instead of 1006, then closes the connection.
-func closeWSConnection(conn *websocket.Conn) {
-	_ = conn.WriteControl(websocket.CloseMessage,
-		websocket.FormatCloseMessage(websocket.CloseGoingAway, "server stopping"),
-		time.Now().Add(wsCloseFrameTimeout))
-	_ = conn.Close()
+// closeWSConnection sends Going Away and then closes the transport.
+func closeWSConnection(conn *websocket.Conn, transport wsServerTransport) {
+	// Release Coder's state and the compression verifier after closing the
+	// wire, even if an OpAMP connection callback is still running.
+	defer conn.CloseNow()
+	ctx, cancel := context.WithTimeout(context.Background(), wsCloseFrameTimeout)
+	defer cancel()
+	abort := context.AfterFunc(ctx, func() { closeWSTransport(transport.conn) })
+	defer abort()
+	if err := transport.control.SendClose(ctx, uint16(websocket.StatusGoingAway), "server stopping"); err != nil {
+		closeWSTransport(transport.conn)
+		return
+	}
+	// Preserve TLS close_notify on a successful write. The watchdog also
+	// bounds the transport close if the TLS alert cannot be written.
+	if err := transport.conn.Close(); err != nil {
+		// A concurrent TLS Close can report net.ErrClosed while its alert
+		// is still writing. Close the socket before disarming the timer.
+		closeWSTransport(transport.conn)
+	}
 }
 
 // stoppedRetryAfterHeader returns the Retry-After value for d, or "" if the
@@ -297,13 +313,13 @@ func (s *server) wsStopped() bool {
 // trackWSConnection registers conn so that Stop can close it. It returns nil
 // if the server is stopped, in which case the caller must close conn.
 // Otherwise the caller passes the returned WaitGroup to untrackWSConnection.
-func (s *server) trackWSConnection(conn *websocket.Conn) *sync.WaitGroup {
+func (s *server) trackWSConnection(conn *websocket.Conn, transport wsServerTransport) *sync.WaitGroup {
 	s.wsConnsMu.Lock()
 	defer s.wsConnsMu.Unlock()
 	if s.wsConnsStopped {
 		return nil
 	}
-	s.wsConns[conn] = struct{}{}
+	s.wsConns[conn] = transport
 	s.wsConnsWg.Add(1)
 	return s.wsConnsWg
 }
@@ -343,9 +359,8 @@ func (s *server) httpHandler(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// No, it is a WebSocket. In Attach mode the embedding http.Server can
-	// still route requests here after Stop. Refuse them before the upgrade so
-	// the agent backs off instead of reconnecting right away.
+	// In Attach mode the embedding HTTP server can keep routing requests
+	// here after Stop. Ask the agent to back off before trying again.
 	if s.wsStopped() {
 		if v := stoppedRetryAfterHeader(s.settings.StoppedRetryAfter); v != "" {
 			w.Header().Set("Retry-After", v)
@@ -354,17 +369,43 @@ func (s *server) httpHandler(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// Upgrade it.
-	conn, err := s.wsUpgrader.Upgrade(w, req, nil)
+	// No, it is a WebSocket. Upgrade it. Record the hijacked network
+	// connection, as the WebSocket library does not expose it.
+	hijackRecorder := internal.NewHijackRecorder(w)
+	var acceptWriter http.ResponseWriter = w
+	if internal.CanHijack(w) {
+		if s.settings.EnableCompression {
+			hijackRecorder.ValidateCompression(s.settings.MaxMessageSize)
+		}
+		acceptWriter = hijackRecorder
+	}
+	control := hijackRecorder.EnableControlWrites(closeWSTransport)
+	opts := *s.wsAcceptOptions
+	var keepalive *wsKeepalive
+	if interval := s.settings.WebSocketPingInterval; interval > 0 {
+		timeout, raised := wsKeepaliveTimeout(interval, s.settings.WebSocketPongTimeout)
+		if raised {
+			s.logger.Debugf(req.Context(), "WebSocketPongTimeout %v is below 2 * WebSocketPingInterval, using %v",
+				s.settings.WebSocketPongTimeout, timeout)
+		}
+		keepalive = &wsKeepalive{interval: interval, timeout: timeout, ping: control.Ping}
+	}
+	setWSControlCallbacks(&opts, control, keepalive)
+	conn, err := websocket.Accept(acceptWriter, req, &opts)
 	if err != nil {
 		s.logger.Errorf(req.Context(), "Cannot upgrade HTTP connection to WebSocket: %v", err)
 		return
 	}
 
+	transport, checkCompression := hijackRecorder.Conn(), hijackRecorder.CompressionCheck()
+	if keepalive != nil {
+		keepalive.conn = transport
+	}
 	// Stop can still run between the check above and here.
-	wg := s.trackWSConnection(conn)
+	tracked := wsServerTransport{conn: transport, control: control}
+	wg := s.trackWSConnection(conn, tracked)
 	if wg == nil {
-		closeWSConnection(conn)
+		closeWSConnection(conn, tracked)
 		return
 	}
 
@@ -372,29 +413,25 @@ func (s *server) httpHandler(w http.ResponseWriter, req *http.Request) {
 	// Handle the connection on a separate goroutine.
 	go func() {
 		defer s.untrackWSConnection(conn, wg)
-		s.handleWSConnection(req.Context(), conn, &connectionCallbacks)
+		s.handleWSConnection(req.Context(), conn, transport, checkCompression, keepalive, &connectionCallbacks)
 	}()
 }
 
-func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Conn, connectionCallbacks *serverTypes.ConnectionCallbacks) {
-	if s.settings.MaxMessageSize >= 0 {
-		wsConn.SetReadLimit(s.settings.MaxMessageSize)
+// wsCompressionMode returns the WebSocket compression mode for the
+// EnableCompression setting.
+func wsCompressionMode(enableCompression bool) websocket.CompressionMode {
+	if enableCompression {
+		return websocket.CompressionNoContextTakeover
 	}
-	agentConn := newWSConnection(wsConn, s.settings.MaxMessageSize, s.settings.PayloadSigner != nil)
+	return websocket.CompressionDisabled
+}
 
-	extendReadDeadline := func() {}
-	if interval := s.settings.WebSocketPingInterval; interval > 0 {
-		timeout, raised := wsKeepaliveTimeout(interval, s.settings.WebSocketPongTimeout)
-		if raised {
-			s.logger.Debugf(reqCtx, "WebSocketPongTimeout %v is below 2 * WebSocketPingInterval, using %v",
-				s.settings.WebSocketPongTimeout, timeout)
-		}
-		stop := startWSKeepalive(wsConn, interval, timeout, func(err error) {
-			s.logger.Errorf(context.Background(), "Cannot send a WebSocket ping, closing the connection: %v", err)
-		})
-		defer stop()
-		extendReadDeadline = func() { _ = wsConn.SetReadDeadline(time.Now().Add(timeout)) }
-	}
+func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Conn, netConn net.Conn, checkCompression func(uint64) error, keepalive *wsKeepalive, connectionCallbacks *serverTypes.ConnectionCallbacks) {
+	wsConn.SetReadLimit(internal.WSReadLimit(s.settings.MaxMessageSize))
+	agentConn := newWSConnection(wsConn, netConn, s.settings.MaxMessageSize, s.settings.PayloadSigner != nil)
+	// Coder's Write sends the entire message in one frame. Streaming large
+	// messages lets keepalive Pings go out between data frames.
+	agentConn.fragmentWrites = keepalive != nil
 
 	defer func() {
 		// Close the connection when all is done.
@@ -411,10 +448,20 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 
 		connectionCallbacks.OnConnectionClose(agentConn)
 	}()
+	if keepalive != nil {
+		stop := keepalive.start(func(err error) {
+			s.logger.Errorf(context.Background(), "Cannot send a WebSocket ping, closing the connection: %v", err)
+		})
+		defer stop()
+	}
 
 	connectionCallbacks.OnConnected(reqCtx, agentConn)
 
 	sentCustomCapabilities := false
+
+	// reader reads the messages from this connection.
+	reader := internal.NewWSMessageReader(s.settings.MaxMessageSize)
+	reader.CompressionCheck = checkCompression
 
 	// Loop until fail to read from the WebSocket connection.
 	for {
@@ -423,13 +470,15 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 
 		// Refresh the deadline right before reading, so time spent processing the
 		// previous message doesn't count against the peer.
-		extendReadDeadline()
+		if keepalive != nil {
+			keepalive.extendReadDeadline()
+		}
 
 		// Block until the next message can be read.
-		mt, msgBytes, err := wsConn.ReadMessage()
+		mt, msgBytes, err := readWSMessage(msgContext, wsConn, &reader)
 		isBreak, err := func() (bool, error) {
 			if err != nil {
-				if !websocket.IsUnexpectedCloseError(err, websocket.CloseNormalClosure) {
+				if !isUnexpectedCloseError(err) {
 					// This is a normal closing of the WebSocket connection.
 					s.logger.Debugf(msgContext, "Agent disconnected: %v", err)
 					return true, err
@@ -437,7 +486,7 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 				s.logger.Errorf(msgContext, "Cannot read a message from WebSocket: %v", err)
 				return true, err
 			}
-			if mt != websocket.BinaryMessage {
+			if mt != int(websocket.MessageBinary) {
 				err = fmt.Errorf("unexpected message type: %v, must be binary message", mt)
 				s.logger.Errorf(msgContext, "Cannot process a message from WebSocket: %v", err)
 				return false, err
@@ -452,8 +501,10 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 			return false, nil
 		}()
 		if err != nil {
-			if !websocket.IsCloseError(err, websocket.CloseNormalClosure) {
-				connectionCallbacks.OnReadMessageError(agentConn, mt, msgBytes, err)
+			if websocket.CloseStatus(err) != websocket.StatusNormalClosure {
+				// msgBytes is only valid until the next read; the callback
+				// may keep it.
+				connectionCallbacks.OnReadMessageError(agentConn, mt, bytes.Clone(msgBytes), err)
 			}
 			if isBreak {
 				break
@@ -501,70 +552,33 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 	}
 }
 
-// wsKeepaliveTimeout returns the read timeout to use for the given ping interval.
-// It is never shorter than two intervals, otherwise an idle but healthy agent would
-// be cut off between pings. The bool is true when a configured value was raised.
-func wsKeepaliveTimeout(interval, timeout time.Duration) (time.Duration, bool) {
-	min := 2 * interval
-	if timeout <= 0 {
-		return min, false
+// readWSMessage reads the next message from wsConn with reader. The message type
+// is returned as an int for OnReadMessageError: as with gorilla/websocket, it
+// is -1 when the read fails before a message starts. When it fails during a
+// message, the part of the message that was read is returned. The returned
+// bytes are only valid until the next read.
+func readWSMessage(ctx context.Context, wsConn *websocket.Conn, reader *internal.WSMessageReader) (int, []byte, error) {
+	mt, msgBytes, err := reader.ReadMessage(ctx, wsConn)
+	if mt == 0 {
+		return -1, nil, err
 	}
-	if timeout < min {
-		return min, true
-	}
-	return timeout, false
+	return int(mt), msgBytes, err
 }
 
-// startWSKeepalive makes the connection detect dead peers. It sends a ping every
-// interval and requires some traffic (a message, ping or pong) from the peer within
-// timeout, otherwise reads fail with a timeout and the connection is closed by the
-// caller. If a ping can't be written, onPingError is called and the connection is
-// closed, which also unblocks a Send that is stuck writing to the peer. The returned
-// func stops the ping loop.
-func startWSKeepalive(wsConn *websocket.Conn, interval, timeout time.Duration, onPingError func(error)) func() {
-	extend := func() { _ = wsConn.SetReadDeadline(time.Now().Add(timeout)) }
-	extend()
-	wsConn.SetPongHandler(func(string) error {
-		extend()
-		return nil
-	})
-	// Same as the default ping handler, but also refreshes the read deadline.
-	wsConn.SetPingHandler(func(appData string) error {
-		extend()
-		err := wsConn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(time.Second))
-		if errors.Is(err, websocket.ErrCloseSent) {
-			return nil
-		}
-		var netErr net.Error
-		if errors.As(err, &netErr) && netErr.Timeout() {
-			return nil
-		}
-		return err
-	})
-
-	done := make(chan struct{})
-	go func() {
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-ticker.C:
-				if err := wsConn.WriteControl(websocket.PingMessage, nil, time.Now().Add(timeout)); err != nil {
-					// ErrCloseSent and net.ErrClosed mean the connection is already
-					// being shut down, which isn't worth reporting.
-					if !errors.Is(err, websocket.ErrCloseSent) && !errors.Is(err, net.ErrClosed) {
-						onPingError(err)
-					}
-					_ = wsConn.Close()
-					return
-				}
-			}
-		}
-	}()
-	var once sync.Once
-	return func() { once.Do(func() { close(done) }) }
+// isUnexpectedCloseError reports whether err ends the WebSocket connection
+// unexpectedly: with a close status other than normal closure, or without a
+// close frame because the peer dropped the connection. gorilla/websocket
+// reported the latter as abnormal closure (1006). An error after the
+// connection was closed locally is not unexpected.
+func isUnexpectedCloseError(err error) bool {
+	switch websocket.CloseStatus(err) {
+	case websocket.StatusNormalClosure:
+		return false
+	case -1:
+		return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+	default:
+		return true
+	}
 }
 
 func readAllLimited(w http.ResponseWriter, r io.ReadCloser, limit int64, kind string) ([]byte, error) {

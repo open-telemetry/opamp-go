@@ -7,7 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/open-telemetry/opamp-go/internal"
 	"github.com/open-telemetry/opamp-go/protobufs"
@@ -32,14 +33,16 @@ var ErrInstanceUidRequired = errors.New("server: ServerToAgent.InstanceUid must 
 
 // wsConnection represents a persistent OpAMP connection over a WebSocket.
 type wsConnection struct {
-	// The websocket library does not allow multiple concurrent write operations,
-	// so ensure that we only have a single operation in progress at a time.
-	// For more: https://pkg.go.dev/github.com/gorilla/websocket#hdr-Concurrency
-	connMutex sync.Mutex
+	// wsConn is safe for concurrent writes. signMutex only serializes signed
+	// sends; see Send.
 	wsConn    *websocket.Conn
-	closed    atomic.Bool
+	signMutex sync.Mutex
+	// netConn is the network connection that wsConn runs on.
+	netConn net.Conn
+	closed  atomic.Bool
 
 	maxMessageSize int64
+	fragmentWrites bool
 
 	// requiresNegotiation (server has a PayloadSigner) blocks Send until
 	// negotiated, i.e. until the first AgentToServer has been processed.
@@ -54,9 +57,10 @@ type wsConnection struct {
 
 var _ types.Connection = (*wsConnection)(nil)
 
-func newWSConnection(wsConn *websocket.Conn, maxMessageSize int64, requiresNegotiation bool) *wsConnection {
+func newWSConnection(wsConn *websocket.Conn, netConn net.Conn, maxMessageSize int64, requiresNegotiation bool) *wsConnection {
 	return &wsConnection{
 		wsConn:              wsConn,
+		netConn:             netConn,
 		maxMessageSize:      maxMessageSize,
 		requiresNegotiation: requiresNegotiation,
 	}
@@ -85,7 +89,7 @@ func (c *wsConnection) isAttested() bool {
 }
 
 func (c *wsConnection) Connection() net.Conn {
-	return c.wsConn.UnderlyingConn()
+	return c.netConn
 }
 
 func (c *wsConnection) Send(ctx context.Context, message *protobufs.ServerToAgent) error {
@@ -93,34 +97,48 @@ func (c *wsConnection) Send(ctx context.Context, message *protobufs.ServerToAgen
 		return ErrSendBeforeNegotiated
 	}
 
-	c.connMutex.Lock()
-	defer c.connMutex.Unlock()
+	// ctx is deliberately not passed to the write: the WebSocket library closes
+	// the whole connection when the context of a write is cancelled, and Send
+	// has never tied the connection's lifetime to ctx.
+	writeCtx := context.Background()
 
-	if state := c.signing.Load(); state != nil {
-		// A heartbeat response (instance_uid only) MAY be sent unsigned.
-		if internal.IsHeartbeatServerToAgent(message) {
-			return internal.WriteWSMessage(c.wsConn, message, c.maxMessageSize)
-		}
-		if len(message.InstanceUid) == 0 {
-			return ErrInstanceUidRequired
-		}
-		env, err := state.signOutgoing(ctx, message)
-		if err != nil {
-			return err
-		}
-		if err := internal.WriteWSMessage(c.wsConn, env, c.maxMessageSize); err != nil {
-			return err
-		}
-		state.markDelivered(env)
-		return nil
+	state := c.signing.Load()
+	if state == nil || internal.IsHeartbeatServerToAgent(message) {
+		// Unsigned messages, including the heartbeat responses an attested
+		// connection MAY send unsigned, need no locking.
+		return c.writeMessage(writeCtx, message)
+	}
+	if len(message.InstanceUid) == 0 {
+		return ErrInstanceUidRequired
 	}
 
-	return internal.WriteWSMessage(c.wsConn, message, c.maxMessageSize)
+	// Signing, the write and markDelivered must not interleave with another
+	// signed Send, or a message could omit a certificate chain that the Agent
+	// has not received yet.
+	c.signMutex.Lock()
+	defer c.signMutex.Unlock()
+
+	env, err := state.signOutgoing(ctx, message)
+	if err != nil {
+		return err
+	}
+	if err := c.writeMessage(writeCtx, env); err != nil {
+		return err
+	}
+	state.markDelivered(env)
+	return nil
+}
+
+func (c *wsConnection) writeMessage(ctx context.Context, msg proto.Message) error {
+	if c.fragmentWrites {
+		return internal.WriteFragmentedWSMessage(ctx, c.wsConn, msg, c.maxMessageSize)
+	}
+	return internal.WriteWSMessage(ctx, c.wsConn, msg, c.maxMessageSize)
 }
 
 func (c *wsConnection) Disconnect() error {
 	if !c.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	return c.wsConn.Close()
+	return c.wsConn.CloseNow()
 }

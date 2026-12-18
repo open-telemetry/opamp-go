@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/google/uuid"
-	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -93,7 +93,7 @@ func TestServerToAgentCommand(t *testing.T) {
 			sender := WSSender{}
 			capabilities := protobufs.AgentCapabilities_AgentCapabilities_AcceptsRestartCommand
 			clientSyncedState.SetCapabilities(&capabilities)
-			receiver := NewWSReceiver(TestLogger{t}, callbacks, nil, &sender, &clientSyncedState, nil, new(sync.Mutex), time.Second, nil, "", nil)
+			receiver := NewWSReceiver(TestLogger{t}, callbacks, nil, 0, &sender, &clientSyncedState, nil, new(sync.Mutex), time.Second, nil, "", nil)
 			receiver.processor.ProcessReceivedMessage(context.Background(), &protobufs.ServerToAgent{
 				Command: test.command,
 			})
@@ -148,7 +148,7 @@ func TestServerToAgentCommandExclusive(t *testing.T) {
 		}
 		clientSyncedState := ClientSyncedState{}
 		clientSyncedState.SetCapabilities(&test.capabilities)
-		receiver := NewWSReceiver(TestLogger{t}, callbacks, nil, nil, &clientSyncedState, nil, new(sync.Mutex), time.Second, nil, "", nil)
+		receiver := NewWSReceiver(TestLogger{t}, callbacks, nil, 0, nil, &clientSyncedState, nil, new(sync.Mutex), time.Second, nil, "", nil)
 		receiver.processor.ProcessReceivedMessage(context.Background(), &protobufs.ServerToAgent{
 			Command: &protobufs.ServerToAgentCommand{
 				Type: protobufs.CommandType_CommandType_Restart,
@@ -195,12 +195,7 @@ func TestDecodeMessage(t *testing.T) {
 func TestReceiverLoopStop(t *testing.T) {
 	srv := StartMockServer(t)
 
-	conn, _, err := websocket.DefaultDialer.DialContext(
-		context.Background(),
-		"ws://"+srv.Endpoint,
-		nil,
-	)
-	require.NoError(t, err)
+	conn, _ := dialTestWS(t, "ws://"+srv.Endpoint, nil)
 
 	var receiverLoopStopped atomic.Bool
 
@@ -211,7 +206,7 @@ func TestReceiverLoopStop(t *testing.T) {
 	sender := WSSender{}
 	capabilities := protobufs.AgentCapabilities_AgentCapabilities_AcceptsRestartCommand
 	clientSyncedState.SetCapabilities(&capabilities)
-	receiver := NewWSReceiver(TestLogger{t}, callbacks, conn, &sender, &clientSyncedState, nil, new(sync.Mutex), time.Second, nil, "", nil)
+	receiver := NewWSReceiver(TestLogger{t}, callbacks, conn, 0, &sender, &clientSyncedState, nil, new(sync.Mutex), time.Second, nil, "", nil)
 	ctx, cancel := context.WithCancel(context.Background())
 
 	go func() {
@@ -254,7 +249,7 @@ func TestWSPackageUpdatesInParallel(t *testing.T) {
 	capabilities := protobufs.AgentCapabilities_AgentCapabilities_AcceptsPackages
 	sender := NewSender(&internal.NopLogger{})
 	clientSyncedState.SetCapabilities(&capabilities)
-	receiver := NewWSReceiver(&internal.NopLogger{}, callbacks, nil, sender, clientSyncedState, localPackageState, &mux, time.Second, nil, "", nil)
+	receiver := NewWSReceiver(&internal.NopLogger{}, callbacks, nil, 0, sender, clientSyncedState, localPackageState, &mux, time.Second, nil, "", nil)
 
 	receiver.processor.ProcessReceivedMessage(ctx,
 		&protobufs.ServerToAgent{
@@ -316,8 +311,7 @@ func TestReceiveMessage(t *testing.T) {
 		name: "binary message",
 		server: func(t *testing.T) *httptest.Server {
 			return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				upgrader := websocket.Upgrader{}
-				conn, err := upgrader.Upgrade(w, r, nil)
+				conn, err := websocket.Accept(w, r, nil)
 				require.NoError(t, err)
 
 				uid, err := uuid.NewV7()
@@ -329,7 +323,7 @@ func TestReceiveMessage(t *testing.T) {
 				}
 				msg, err := proto.Marshal(response)
 				require.NoError(t, err)
-				err = conn.WriteMessage(websocket.BinaryMessage, msg)
+				err = conn.Write(context.Background(), websocket.MessageBinary, msg)
 				require.NoError(t, err)
 			}))
 		},
@@ -338,11 +332,10 @@ func TestReceiveMessage(t *testing.T) {
 		name: "text message",
 		server: func(t *testing.T) *httptest.Server {
 			return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				upgrader := websocket.Upgrader{}
-				conn, err := upgrader.Upgrade(w, r, nil)
+				conn, err := websocket.Accept(w, r, nil)
 				require.NoError(t, err)
 
-				err = conn.WriteMessage(websocket.TextMessage, []byte(`Hello, World!`))
+				err = conn.Write(context.Background(), websocket.MessageText, []byte(`Hello, World!`))
 				require.NoError(t, err)
 			}))
 		},
@@ -357,21 +350,16 @@ func TestReceiveMessage(t *testing.T) {
 			u, err := url.Parse(srv.URL)
 			require.NoError(t, err)
 
-			conn, _, err := websocket.DefaultDialer.DialContext(
-				t.Context(),
-				"ws://"+u.Host,
-				nil,
-			)
-			require.NoError(t, err)
+			conn, _ := dialTestWS(t, "ws://"+u.Host, nil)
 
 			callbacks := types.Callbacks{}
 			callbacks.SetDefaults()
 			state := &ClientSyncedState{}
 			capabilities := protobufs.AgentCapabilities_AgentCapabilities_ReportsStatus
 			state.SetCapabilities(&capabilities)
-			rec := NewWSReceiver(&internal.NopLogger{}, callbacks, conn, NewSender(&internal.NopLogger{}), state, nil, new(sync.Mutex), time.Second, nil, "", nil)
+			rec := NewWSReceiver(&internal.NopLogger{}, callbacks, conn, 0, NewSender(&internal.NopLogger{}), state, nil, new(sync.Mutex), time.Second, nil, "", nil)
 
-			err = rec.receiveMessage(context.Background(), &protobufs.ServerToAgent{})
+			err = rec.receiveMessage(t.Context(), &protobufs.ServerToAgent{})
 			if tc.hasError {
 				assert.Error(t, err)
 			} else {

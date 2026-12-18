@@ -3,10 +3,11 @@ package internal
 import (
 	"context"
 	"errors"
+	"net"
 	"sync/atomic"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/open-telemetry/opamp-go/client/types"
@@ -51,17 +52,20 @@ func NewSender(logger types.Logger) *WSSender {
 }
 
 // Start the sender and send the first message that was set via NextMessage().Update()
-// earlier. To stop the WSSender cancel the ctx.
-func (s *WSSender) Start(ctx context.Context, conn *websocket.Conn) error {
+// earlier. Cancel ctx to finish pending writes and call sendClose. The callback
+// starts the close handshake without reading from the connection.
+func (s *WSSender) Start(ctx context.Context, conn *websocket.Conn, sendClose func() error) error {
 	s.conn = conn
-	err := s.sendNextMessage(ctx)
+	if err := s.sendNextMessage(context.WithoutCancel(ctx)); err != nil {
+		return err
+	}
 
 	// Run the sender in the background.
 	s.stopped = make(chan struct{})
 	s.err = nil
-	go s.run(ctx)
+	go s.run(ctx, sendClose)
 
-	return err
+	return nil
 }
 
 // IsStopped returns a channel that's closed when the sender is stopped.
@@ -115,7 +119,7 @@ func (s *WSSender) shouldSendHeartbeat() <-chan time.Time {
 	return nil
 }
 
-func (s *WSSender) run(ctx context.Context) {
+func (s *WSSender) run(ctx context.Context, sendClose func() error) {
 out:
 	for {
 		select {
@@ -125,8 +129,14 @@ out:
 		case <-s.heartbeatIntervalUpdated:
 			// trigger heartbeat timer reset
 		case <-s.hasPendingMessage:
-			if err := s.sendNextMessage(ctx); err != nil {
-				if isConnectionResetError(err) {
+			// Cancelling ctx must not interrupt a write in progress: the
+			// WebSocket library would close the connection, preventing the
+			// closing handshake below.
+			if err := s.sendNextMessage(context.WithoutCancel(ctx)); err != nil {
+				// The WebSocket library reports net.ErrClosed instead of the
+				// original error once the connection has been closed, e.g. by
+				// a failed read.
+				if isConnectionResetError(err) || errors.Is(err, net.ErrClosed) {
 					s.err = err
 					break out
 				}
@@ -142,8 +152,10 @@ out:
 			default:
 			}
 
-			if err := s.sendCloseMessage(); err != nil && err != websocket.ErrCloseSent {
-				s.err = err
+			// The receiver continues to read application messages through
+			// the peer's Close. The cycle deadline bounds a stalled write.
+			if err := sendClose(); err != nil && !errors.Is(err, net.ErrClosed) {
+				s.logger.Debugf(context.WithoutCancel(ctx), "Could not send WebSocket Close: %v", err)
 			}
 			break out
 		}
@@ -151,14 +163,6 @@ out:
 
 	s.heartbeatTimer.Stop()
 	close(s.stopped)
-}
-
-func (s *WSSender) sendCloseMessage() error {
-	return s.conn.WriteControl(
-		websocket.CloseMessage,
-		websocket.FormatCloseMessage(websocket.CloseNormalClosure, "Normal closure"),
-		time.Now().Add(defaultSendCloseMessageTimeout),
-	)
 }
 
 func (s *WSSender) sendNextMessage(ctx context.Context) error {
@@ -171,7 +175,7 @@ func (s *WSSender) sendNextMessage(ctx context.Context) error {
 }
 
 func (s *WSSender) sendMessage(ctx context.Context, msg *protobufs.AgentToServer) error {
-	if err := internal.WriteWSMessage(s.conn, msg, s.maxMessageSize); err != nil {
+	if err := internal.WriteWSMessage(ctx, s.conn, msg, s.maxMessageSize); err != nil {
 		s.logger.Errorf(ctx, "Cannot write WS message: %v", err)
 		return err
 	}

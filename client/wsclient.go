@@ -3,17 +3,19 @@ package client
 import (
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 
 	dialer "github.com/elastic/proxy-connect-dialer-go"
 
@@ -25,6 +27,9 @@ import (
 
 const (
 	defaultShutdownTimeout = 5 * time.Second
+
+	// defaultHandshakeTimeout bounds the WebSocket opening handshake.
+	defaultHandshakeTimeout = 45 * time.Second
 )
 
 var _ OpAMPClient = (*wsClient)(nil)
@@ -40,10 +45,19 @@ type wsClient struct {
 	// HTTP request headers to use when connecting to OpAMP Server.
 	getHeader func() http.Header
 
-	// Websocket dialer and connection.
-	dialer    websocket.Dialer
-	conn      *websocket.Conn
-	connMutex sync.RWMutex
+	// HTTP transport and options used to dial the WebSocket, and the
+	// resulting connection.
+	transport        *http.Transport
+	dialOptions      wsDialOptions
+	conn             *websocket.Conn
+	connTransport    net.Conn
+	sendClose        func() error
+	checkCompression func(uint64) error
+	connMutex        sync.RWMutex
+
+	// proxyFromEnvironment selects the proxy when ProxyURL is not set.
+	// This field is currently only modified during testing.
+	proxyFromEnvironment func(*http.Request) (*url.URL, error)
 
 	// The sender is responsible for sending portion of the OpAMP protocol.
 	sender *internal.WSSender
@@ -78,9 +92,10 @@ func NewWebSocket(logger types.Logger) *wsClient {
 
 	sender := internal.NewSender(logger)
 	w := &wsClient{
-		common:              internal.NewClientCommon(logger, sender),
-		sender:              sender,
-		connShutdownTimeout: defaultShutdownTimeout,
+		common:               internal.NewClientCommon(logger, sender),
+		sender:               sender,
+		connShutdownTimeout:  defaultShutdownTimeout,
+		proxyFromEnvironment: http.ProxyFromEnvironment,
 	}
 	return w
 }
@@ -91,7 +106,7 @@ func (c *wsClient) Start(ctx context.Context, settings types.StartSettings) erro
 	}
 
 	// Prepare connection settings.
-	c.dialer = *websocket.DefaultDialer
+	c.transport = newWSTransport()
 
 	if settings.ProxyURL != "" {
 		if err := c.useProxy(settings.ProxyURL, settings.ProxyHeaders, settings.TLSConfig); err != nil {
@@ -105,21 +120,43 @@ func (c *wsClient) Start(ctx context.Context, settings types.StartSettings) erro
 		return err
 	}
 
-	c.dialer.EnableCompression = settings.EnableCompression
 	c.maxMessageSize = sharedinternal.ResolveMaxMessageSize(settings.MaxMessageSize)
 	c.sender.SetMaxMessageSize(settings.MaxMessageSize)
 
 	if settings.TLSConfig != nil {
 		c.url.Scheme = "wss"
+		// The WebSocket upgrade uses HTTP/1.1. Preserve that ALPN offer
+		// when the caller configured it.
+		tlsConfig := settings.TLSConfig.Clone()
+		tlsConfig.NextProtos = nil
+		if slices.Contains(settings.TLSConfig.NextProtos, "http/1.1") {
+			tlsConfig.NextProtos = []string{"http/1.1"}
+		}
+		c.transport.TLSClientConfig = tlsConfig
 	}
-	c.dialer.TLSClientConfig = settings.TLSConfig
 
 	// Allow the caller to override how the underlying network connection is
 	// established, e.g. to dial a Unix domain socket. PrepareStart rejects
 	// combining this with ProxyURL, so this cannot clash with the
-	// NetDialContext that useProxy installs.
+	// DialContext that useProxy installs.
 	if settings.DialContext != nil {
-		c.dialer.NetDialContext = settings.DialContext
+		c.transport.DialContext = settings.DialContext
+	}
+	if settings.ProxyURL == "" {
+		c.useEnvironmentProxy()
+	}
+	c.transport.DialContext = dialWithTimeout(c.transport.DialContext, defaultHandshakeTimeout)
+
+	c.dialOptions = wsDialOptions{
+		HTTPClient: &http.Client{
+			Transport: wsOpeningTransport{c.transport},
+			// Handle redirects in tryConnectOnce so CheckRedirect is consulted
+			// and the new location is used for subsequent connection attempts.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}
+	if settings.EnableCompression {
+		c.dialOptions.CompressionMode = websocket.CompressionNoContextTakeover
 	}
 
 	headerFunc := settings.HeaderFunc
@@ -288,7 +325,59 @@ func (c *wsClient) tryConnectOnce(ctx context.Context) (retryAfter sharedinterna
 			}
 		}
 	}()
-	conn, resp, err := c.dialer.DialContext(ctx, c.url.String(), c.getHeader())
+	dialOptions := c.dialOptions
+	dialOptions.HTTPHeader = c.getHeader()
+	if c.url.User != nil {
+		return sharedinternal.OptionalDuration{}, errors.New("websocket: user name and password are not allowed in websocket URL")
+	}
+	dialOptions.HTTPHeader, dialOptions.Subprotocols = websocketSubprotocols(dialOptions.HTTPHeader)
+	// The HTTP client ignores a Host entry in the header map. Honor it, as
+	// gorilla/websocket did, e.g. for virtual hosting behind an IP address.
+	dialOptions.Host = dialOptions.HTTPHeader.Get("Host")
+
+	// Capture the close writer for this upgrade without changing the shared
+	// HTTP client or discarding its transport and redirect policy.
+	baseClient := dialOptions.HTTPClient
+	if baseClient == nil {
+		baseClient = http.DefaultClient
+	}
+	httpClient := *baseClient
+	transport := httpClient.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	var sendClose func() error
+	var checkCompression func(uint64) error
+	httpClient.Transport = sharedinternal.WSUpgradeTransport{
+		RoundTripper: transport,
+		OnUpgrade: func(closeFrame func() error, checkMessage func(uint64) error) {
+			sendClose, checkCompression = closeFrame, checkMessage
+		},
+		ValidateCompression: dialOptions.CompressionMode == websocket.CompressionNoContextTakeover,
+		MaxMessageSize:      c.maxMessageSize,
+	}
+	dialOptions.HTTPClient = &httpClient
+
+	dialCtx, cancelDial := context.WithTimeout(ctx, defaultHandshakeTimeout)
+	defer cancelDial()
+	dialCtx = context.WithValue(dialCtx, dialTargetKey{}, handshakeURL(c.url))
+	opening := &wsOpeningAttempt{}
+	dialCtx = context.WithValue(dialCtx, wsOpeningAttemptKey{}, opening)
+	openingClosed := make(chan struct{})
+	stopOpeningWatch := context.AfterFunc(dialCtx, func() {
+		opening.close()
+		close(openingClosed)
+	})
+	conn, resp, err := dialWebSocket(dialCtx, c.url.String(), &dialOptions)
+	if !stopOpeningWatch() {
+		<-openingClosed
+	}
+	if ctxErr := dialCtx.Err(); ctxErr != nil {
+		if conn != nil {
+			_ = conn.CloseNow()
+		}
+		err = ctxErr
+	}
 	if err != nil {
 		if !c.common.IsStopping() {
 			c.common.Callbacks.OnConnectFailed(ctx, err)
@@ -309,15 +398,44 @@ func (c *wsClient) tryConnectOnce(ctx context.Context) (retryAfter sharedinterna
 	}
 
 	// Successfully connected.
-	if c.maxMessageSize >= 0 {
-		conn.SetReadLimit(c.maxMessageSize)
-	}
+	conn.SetReadLimit(sharedinternal.WSReadLimit(c.maxMessageSize))
 	c.connMutex.Lock()
 	c.conn = conn
+	c.sendClose = sendClose
+	c.checkCompression = checkCompression
+	c.connTransport = opening.socket
 	c.connMutex.Unlock()
 	c.common.Callbacks.OnConnect(ctx)
 
 	return sharedinternal.OptionalDuration{Defined: false}, nil
+}
+
+// websocketSubprotocols transfers an offer from Header or HeaderFunc to the
+// dialer options so it can also validate the server's selection.
+func websocketSubprotocols(header http.Header) (http.Header, []string) {
+	var protocols []string
+	for name, values := range header {
+		if !strings.EqualFold(name, "Sec-WebSocket-Protocol") {
+			continue
+		}
+		for _, value := range values {
+			for token := range strings.SplitSeq(value, ",") {
+				if token = strings.TrimSpace(token); token != "" {
+					protocols = append(protocols, token)
+				}
+			}
+		}
+	}
+	if len(protocols) == 0 {
+		return header, nil
+	}
+	header = header.Clone()
+	for name := range header {
+		if strings.EqualFold(name, "Sec-WebSocket-Protocol") {
+			delete(header, name)
+		}
+	}
+	return header, protocols
 }
 
 // newBackoffPolicy returns a fresh policy for a retry sequence.
@@ -409,7 +527,7 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 	}
 	res.nextDelay = next
 	// Close the underlying connection.
-	defer c.conn.Close()
+	defer c.conn.CloseNow()
 
 	if c.common.IsStopping() {
 		return
@@ -427,25 +545,53 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 		c.sender.NextMessage().Update(func(msg *protobufs.AgentToServer) {})
 	}
 
-	// Create a cancellable context for background processors.
+	// Keep the receiver live when the sender is canceled so it can process
+	// queued messages and the peer's Close during the shutdown grace period.
 	senderCtx, stopSender := context.WithCancel(ctx)
 	defer stopSender()
+	receiverCtx, stopReceiver := context.WithCancel(context.Background())
+	defer stopReceiver()
+
+	// Use a single grace period for pending writes and the closing handshake.
+	// Close the underlying socket at its deadline to interrupt blocked reads
+	// and writes, including a peer that stops sending partway through a frame.
+	socket := c.connTransport
+	shutdownDone := make(chan struct{})
+	shutdownTimedOut := make(chan struct{})
+	stopShutdownWatch := context.AfterFunc(senderCtx, func() {
+		timer := time.NewTimer(c.connShutdownTimeout)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			// Classify a read interrupted by the local timeout as cancellation.
+			stopReceiver()
+			if socket != nil {
+				_ = socket.Close()
+			}
+			close(shutdownTimedOut)
+		case <-shutdownDone:
+		}
+	})
+	defer func() {
+		stopShutdownWatch()
+		close(shutdownDone)
+	}()
 
 	// Connected successfully. Start the sender. This will also send the first
 	// message.
-	if err := c.sender.Start(senderCtx, c.conn); err != nil {
+	if err := c.sender.Start(senderCtx, c.conn, c.sendClose); err != nil {
 		c.common.Logger.Errorf(senderCtx, "Failed to send message after connection: %v", err)
 		// We could not send the report, the only thing we can do is start over.
 		res.connectionFailed = c.common.PayloadTrustEnabled()
 		return
 	}
-
 	// First status report sent. Now loop to receive and process messages.
 	payloadVerifier, tofuEnroller := c.common.PayloadTrust()
 	r := internal.NewWSReceiver(
 		c.common.Logger,
 		c.common.Callbacks,
 		c.conn,
+		c.maxMessageSize,
 		c.sender,
 		&c.common.ClientSyncedState,
 		c.common.PackagesStateProvider,
@@ -455,12 +601,8 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 		c.url.String(),
 		tofuEnroller,
 	)
+	r.SetCompressionCheck(c.checkCompression)
 
-	// When the wsclient is closed, the context passed to runOneCycle will be canceled.
-	// The receiver should keep running and processing messages
-	// until it received a Close message from the server which means the server has no more messages.
-	receiverCtx, stopReceiver := context.WithCancel(context.Background())
-	defer stopReceiver()
 	r.Start(receiverCtx, func() {
 		c.scheduleAgentDisconnect()
 		stopSender()
@@ -468,6 +610,7 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 
 	select {
 	case <-c.sender.IsStopped():
+		stopSender()
 		// sender will send close message to initiate the close handshake
 		if err := c.sender.StoppingErr(); err != nil {
 			c.common.Logger.Debugf(ctx, "Error stopping the sender: %v", err)
@@ -487,9 +630,8 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 		select {
 		case <-r.IsStopped():
 			c.common.Logger.Debugf(ctx, "Receiver stopped.")
-		case <-time.After(c.connShutdownTimeout):
+		case <-shutdownTimedOut:
 			c.common.Logger.Debugf(ctx, "Timeout waiting for receiver to stop.")
-			stopReceiver()
 			<-r.IsStopped()
 		}
 		res.attested = r.WasAttested()
@@ -566,9 +708,207 @@ func (c *wsClient) runUntilStopped(ctx context.Context) {
 	}
 }
 
-// useProxy sets the websocket dialer to use the passed proxy URL.
+// newWSTransport returns the HTTP transport used for the WebSocket opening
+// handshake. It does not derive from http.DefaultTransport: an application may
+// have replaced that with a RoundTripper of another type, or set dial hooks on
+// it that would bypass the client's proxy and TLS settings. The settings
+// disable HTTP/2 and keep each HTTP handshake on its own connection.
+func newWSTransport() *http.Transport {
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{KeepAlive: 30 * time.Second}).DialContext,
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   defaultHandshakeTimeout,
+		ExpectContinueTimeout: 1 * time.Second,
+		// A non-nil, empty map disables HTTP/2.
+		TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
+	}
+}
+
+// dialWithTimeout returns a dial function that calls dial, or a default
+// net.Dialer if dial is nil, with a context that times out after timeout.
+//
+// Register the socket for the opening handshake and its closing watchdog.
+func dialWithTimeout(dial func(ctx context.Context, network, addr string) (net.Conn, error), timeout time.Duration) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		conn, err := dial(ctx, network, addr)
+		if err == nil && conn != nil {
+			if err := recordWSOpeningSocket(ctx, conn); err != nil {
+				return nil, err
+			}
+		}
+		return conn, err
+	}
+}
+
+// dialTargetKey is the context key under which tryConnectOnce passes the URL
+// of the opening handshake, as returned by handshakeURL, to the transport's
+// DialContext.
+type dialTargetKey struct{}
+
+// handshakeURL returns u with a ws or wss scheme replaced by http or https,
+// the URL that the opening handshake is sent to.
+func handshakeURL(u *url.URL) *url.URL {
+	h := *u
+	switch strings.ToLower(h.Scheme) {
+	case "ws":
+		h.Scheme = "http"
+	case "wss":
+		h.Scheme = "https"
+	}
+	return &h
+}
+
+// isConnectProxy reports whether connections are tunneled through the proxy
+// with a CONNECT request.
+func isConnectProxy(proxyURL *url.URL) bool {
+	return strings.EqualFold(proxyURL.Scheme, "http") || strings.EqualFold(proxyURL.Scheme, "https")
+}
+
+// dialContextFunc adapts a dial function to the dialer interfaces of
+// github.com/elastic/proxy-connect-dialer-go.
+type dialContextFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+func (f dialContextFunc) Dial(network, addr string) (net.Conn, error) {
+	return f(context.Background(), network, addr)
+}
+
+func (f dialContextFunc) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return f(ctx, network, addr)
+}
+
+// newProxyConnectDial returns a dial function that connects through the HTTP
+// or HTTPS proxy at proxyURL with a CONNECT request, reaching the proxy with
+// forward.
+//
+// The proxy dialer uses its context only to connect to the proxy, so the
+// connection to the proxy gets the context's deadline, as with
+// gorilla/websocket, until the tunnel is established: a proxy that accepts the
+// connection but never answers cannot block the dial forever.
+func newProxyConnectDial(proxyURL *url.URL, forward dialContextFunc, opts ...dialer.Option) (dialContextFunc, error) {
+	withDeadline := dialContextFunc(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := forward(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		if err := recordWSOpeningSocket(ctx, conn); err != nil {
+			return nil, err
+		}
+		if deadline, ok := ctx.Deadline(); ok {
+			if err := conn.SetDeadline(deadline); err != nil {
+				_ = conn.Close()
+				return nil, err
+			}
+		}
+		return conn, nil
+	})
+	proxyDialer, err := dialer.NewProxyConnectDialer(proxyURL, withDeadline, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := proxyDialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		// The tunnel is established; the opening handshake and the WebSocket
+		// connection set their own deadlines.
+		if err := conn.SetDeadline(time.Time{}); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		return conn, nil
+	}, nil
+}
+
+// newDefaultProxyDial uses standard proxy ports and preserves Gorilla's URL
+// authentication for environment proxies and explicit proxies without custom
+// CONNECT headers. For HTTPS the dialer uses the proxy hostname and system roots.
+func newDefaultProxyDial(proxyURL *url.URL, forward dialContextFunc) (dialContextFunc, error) {
+	proxy := *proxyURL
+	if proxy.Port() == "" {
+		port := "80"
+		if strings.EqualFold(proxy.Scheme, "https") {
+			port = "443"
+		}
+		proxy.Host = net.JoinHostPort(proxy.Hostname(), port)
+	}
+	var opts []dialer.Option
+	if user := proxy.User; user != nil {
+		proxy.User = nil
+		if password, ok := user.Password(); ok {
+			credentials := base64.StdEncoding.EncodeToString([]byte(user.Username() + ":" + password))
+			opts = append(opts, dialer.WithProxyConnectHeaders(http.Header{
+				"Proxy-Authorization": []string{"Basic " + credentials},
+			}))
+		}
+	}
+	return newProxyConnectDial(&proxy, forward, opts...)
+}
+
+// useEnvironmentProxy makes the transport use the proxy that
+// c.proxyFromEnvironment selects for each connection attempt, as
+// gorilla/websocket did. As with an explicit ProxyURL, HTTP and HTTPS proxies
+// are always used through a CONNECT tunnel: for ws:// URLs the HTTP transport
+// would otherwise send the opening handshake to the proxy as a regular
+// request, which proxies that only allow CONNECT reject. Other proxies, such
+// as SOCKS5, are left to the transport.
+//
+// This method is not thread safe and must be called before c.transport is used.
+func (c *wsClient) useEnvironmentProxy() {
+	proxyFunc := c.proxyFromEnvironment
+	c.transport.Proxy = func(req *http.Request) (*url.URL, error) {
+		if target, ok := req.Context().Value(dialTargetKey{}).(*url.URL); ok {
+			// NewClientConn supplies a synthetic request without the target
+			// port. Proxy selection must honor the original URL and NO_PROXY.
+			proxyRequest := *req
+			proxyRequest.URL = target
+			req = &proxyRequest
+		}
+		proxyURL, err := proxyFunc(req)
+		if err != nil || proxyURL == nil || isConnectProxy(proxyURL) {
+			// A CONNECT proxy is used by DialContext instead.
+			return nil, err
+		}
+		return proxyURL, nil
+	}
+
+	var forward dialContextFunc = c.transport.DialContext
+	if forward == nil {
+		forward = (&net.Dialer{}).DialContext
+	}
+	c.transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		target, _ := ctx.Value(dialTargetKey{}).(*url.URL)
+		if target == nil {
+			return forward(ctx, network, addr)
+		}
+		proxyURL, err := proxyFunc(&http.Request{URL: target})
+		if err != nil {
+			return nil, err
+		}
+		if proxyURL == nil || !isConnectProxy(proxyURL) {
+			return forward(ctx, network, addr)
+		}
+		c.common.Logger.Debugf(ctx, "Connecting to %s through proxy %s://%s", addr, proxyURL.Scheme, proxyURL.Host)
+		proxyDial, err := newDefaultProxyDial(proxyURL, forward)
+		if err != nil {
+			return nil, err
+		}
+		return proxyDial(ctx, network, addr)
+	}
+}
+
+// useProxy sets the websocket transport to use the passed proxy URL.
 // If the proxy has no schema http is used.
-// This method is not thread safe and must be called before c.dialer is used.
+// This method is not thread safe and must be called before c.transport is used.
 func (c *wsClient) useProxy(proxy string, headers http.Header, cfg *tls.Config) error {
 	proxyURL, err := url.Parse(proxy)
 	if err != nil || proxyURL.Scheme == "" || proxyURL.Host == "" { // error or bad URL - try to use http as scheme to resolve
@@ -582,35 +922,34 @@ func (c *wsClient) useProxy(proxy string, headers http.Header, cfg *tls.Config) 
 	}
 
 	// Clear previous settings
-	c.dialer.Proxy = nil
-	c.dialer.NetDialContext = nil
-	c.dialer.NetDialTLSContext = nil
+	c.transport.Proxy = nil
+	c.transport.DialContext = nil
 
 	switch strings.ToLower(proxyURL.Scheme) {
-	case "http":
-		// FIXME: dialer.NetDialContext is currently used as a work around instead of setting dialer.Proxy as gorilla/websockets does not have 1st class support for setting proxy connect headers
-		// Once http://github.com/gorilla/websocket/issues/479 is complete, we should use dialer.Proxy, and dialer.ProxyConnectHeader
-		if len(headers) > 0 {
-			dialer, err := dialer.NewProxyConnectDialer(proxyURL, &net.Dialer{}, dialer.WithProxyConnectHeaders(headers))
-			if err != nil {
-				return err
+	case "http", "https":
+		// Always tunnel through the proxy with a CONNECT request, also for
+		// plain ws:// URLs, which the HTTP transport would otherwise send to
+		// the proxy as a regular request. The transport performs the TLS
+		// handshake with the Server over the tunnel for wss:// URLs.
+		var proxyDial dialContextFunc
+		forward := (&net.Dialer{}).DialContext
+		if len(headers) == 0 {
+			proxyDial, err = newDefaultProxyDial(proxyURL, forward)
+		} else {
+			opts := []dialer.Option{dialer.WithProxyConnectHeaders(headers)}
+			if strings.EqualFold(proxyURL.Scheme, "https") {
+				// Explicit HTTPS proxies with custom headers historically use
+				// the configured TLS settings for the proxy connection.
+				opts = append(opts, dialer.WithTLS(cfg))
 			}
-			c.dialer.NetDialContext = dialer.DialContext
-			return nil
+			proxyDial, err = newProxyConnectDial(proxyURL, forward, opts...)
 		}
-		c.dialer.Proxy = http.ProxyURL(proxyURL) // No connect headers, use a regular proxy
-	case "https":
-		if len(headers) > 0 {
-			dialer, err := dialer.NewProxyConnectDialer(proxyURL, &net.Dialer{}, dialer.WithTLS(cfg), dialer.WithProxyConnectHeaders(headers))
-			if err != nil {
-				return err
-			}
-			c.dialer.NetDialTLSContext = dialer.DialContext
-			return nil
+		if err != nil {
+			return err
 		}
-		c.dialer.Proxy = http.ProxyURL(proxyURL) // No connect headers, use a regular proxy
+		c.transport.DialContext = proxyDial
 	default: // catches socks5
-		c.dialer.Proxy = http.ProxyURL(proxyURL)
+		c.transport.Proxy = http.ProxyURL(proxyURL)
 	}
 	return nil
 }
