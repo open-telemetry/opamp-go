@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"net"
 	"sync"
 	"time"
 
@@ -73,20 +74,31 @@ func NewAgent(
 	conn types.Connection,
 ) *Agent {
 	agent := &Agent{InstanceId: instanceId, InstanceIdStr: uuid.UUID(instanceId).String(), conn: conn}
-	tslConn, ok := conn.Connection().(*tls.Conn)
-	if ok {
-		// Client is using TLS connection.
-		connState := tslConn.ConnectionState()
-		if len(connState.PeerCertificates) > 0 {
-			// Client uses client-side certificate. Get certificate details to display in the UI.
-			leafClientCert := connState.PeerCertificates[0]
-			fingerprint := sha256.Sum256(leafClientCert.Raw)
-			agent.ClientCert = leafClientCert
-			agent.ClientCertSha256Fingerprint = fmt.Sprintf("%X", fingerprint)
-		}
-	}
-
+	agent.ClientCert, agent.ClientCertSha256Fingerprint = clientCertificate(conn.Connection())
 	return agent
+}
+
+// clientCertificate returns the client-side certificate of a TLS connection
+// and its fingerprint, to display in the UI.
+func clientCertificate(conn net.Conn) (*x509.Certificate, string) {
+	tlsConn, ok := conn.(*tls.Conn)
+	if !ok {
+		return nil, ""
+	}
+	peerCertificates := tlsConn.ConnectionState().PeerCertificates
+	if len(peerCertificates) == 0 {
+		return nil, ""
+	}
+	fingerprint := sha256.Sum256(peerCertificates[0].Raw)
+	return peerCertificates[0], fmt.Sprintf("%X", fingerprint)
+}
+
+// updateClientCertificate shows the certificate of the connection carrying the
+// Agent's latest message, which changes when an HTTP Agent rotates it.
+func (agent *Agent) updateClientCertificate() {
+	agent.mux.Lock()
+	defer agent.mux.Unlock()
+	agent.ClientCert, agent.ClientCertSha256Fingerprint = clientCertificate(agent.conn.Connection())
 }
 
 func (agent *Agent) ServiceName() string {
@@ -220,6 +232,13 @@ func (agent *Agent) UpdateStatus(
 	agent.mux.Lock()
 	agent.LastSeenAt = time.Now().UTC()
 
+	httpConn, polls := agent.conn.(*httpAgentConnection)
+	if polls && httpConn.replay(statusMsg, response) {
+		// The client retried a request whose response it did not receive.
+		agent.mux.Unlock()
+		return
+	}
+
 	agent.processStatusUpdate(statusMsg, response)
 
 	if statusMsg.ConnectionSettingsRequest != nil {
@@ -232,10 +251,9 @@ func (agent *Agent) UpdateStatus(
 
 	statusUpdateWatchers := agent.statusUpdateWatchers
 	agent.statusUpdateWatchers = nil
-	if conn, ok := agent.conn.(*httpAgentConnection); ok {
-		if notify := conn.addPendingMessage(response); notify != nil {
-			// The next status update can acknowledge the config sent in this response.
-			agent.statusUpdateWatchers = append(agent.statusUpdateWatchers, notify)
+	if polls {
+		if received := httpConn.deliver(statusMsg, response); received != nil {
+			statusUpdateWatchers = append(statusUpdateWatchers, received)
 		}
 	}
 
@@ -457,8 +475,7 @@ func (agent *Agent) SetCustomConfig(
 		msg := &protobufs.ServerToAgent{
 			RemoteConfig: agent.remoteConfig,
 		}
-		if conn, ok := agent.conn.(*httpAgentConnection); ok {
-			conn.enqueue(msg, notifyWhenConfigIsApplied)
+		if conn, ok := agent.conn.(*httpAgentConnection); ok && conn.enqueue(msg, notifyWhenConfigIsApplied) {
 			agent.mux.Unlock()
 			return
 		}

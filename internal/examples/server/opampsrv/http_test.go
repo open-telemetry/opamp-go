@@ -261,27 +261,184 @@ func TestHTTPConfigWatcherWaitsForStatusAfterDelivery(t *testing.T) {
 	}
 }
 
-func TestWebSocketAgentStillReceivesPushAndDisconnects(t *testing.T) {
-	srv, endpoint := startTestServer(t)
+type webSocketAgent struct {
+	t    *testing.T
+	conn *websocket.Conn
+}
+
+func dialWebSocketAgent(t *testing.T, endpoint string) *webSocketAgent {
+	t.Helper()
 	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(endpoint, "http"), nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { conn.Close() })
 	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	return &webSocketAgent{t, conn}
+}
+
+func (a *webSocketAgent) write(msg *protobufs.AgentToServer) {
+	a.t.Helper()
+	require.NoError(a.t, internal.WriteWSMessage(a.conn, msg, -1))
+}
+
+func (a *webSocketAgent) read() *protobufs.ServerToAgent {
+	a.t.Helper()
+	_, body, err := a.conn.ReadMessage()
+	require.NoError(a.t, err)
+	response := &protobufs.ServerToAgent{}
+	require.NoError(a.t, internal.DecodeWSMessage(body, response))
+	return response
+}
+
+func TestWebSocketAgentStillReceivesPushAndDisconnects(t *testing.T) {
+	srv, endpoint := startTestServer(t)
+	agent := dialWebSocketAgent(t, endpoint)
 	id := data.InstanceId([]byte("websocket-agent1"))
-	require.NoError(t, internal.WriteWSMessage(conn, &protobufs.AgentToServer{InstanceUid: id[:], SequenceNum: 1}, -1))
-	read := func() *protobufs.ServerToAgent {
-		t.Helper()
-		_, body, err := conn.ReadMessage()
-		require.NoError(t, err)
-		response := &protobufs.ServerToAgent{}
-		require.NoError(t, internal.DecodeWSMessage(body, response))
-		return response
-	}
-	assert.Equal(t, serverCapabilities, read().Capabilities)
+	agent.write(&protobufs.AgentToServer{InstanceUid: id[:], SequenceNum: 1})
+	assert.Equal(t, serverCapabilities, agent.read().Capabilities)
 	require.NotNil(t, srv.agents.FindAgent(id))
 	message := &protobufs.ServerToAgent{CustomMessage: &protobufs.CustomMessage{Capability: "example.test", Type: "push", Data: []byte("hello")}}
 	srv.agents.SendCustomMessageToAgent(id, message)
-	assert.True(t, proto.Equal(message.CustomMessage, read().CustomMessage))
-	require.NoError(t, conn.Close())
+	assert.True(t, proto.Equal(message.CustomMessage, agent.read().CustomMessage))
+	require.NoError(t, agent.conn.Close())
 	require.Eventually(t, func() bool { return srv.agents.FindAgent(id) == nil }, time.Second, time.Millisecond)
+}
+
+func configMap(body string) *protobufs.AgentConfigMap {
+	return &protobufs.AgentConfigMap{ConfigMap: map[string]*protobufs.AgentConfigObject{"": {Body: []byte(body)}}}
+}
+
+func TestHTTPQueuedConfigLeavesCachedConfigIntact(t *testing.T) {
+	srv, endpoint := startTestServer(t)
+	client := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(client.CloseIdleConnections)
+	id := data.InstanceId([]byte("http-config-copy"))
+	t.Cleanup(func() { srv.agents.RemoveHTTPAgent(id) })
+	capabilities := uint64(protobufs.AgentCapabilities_AgentCapabilities_AcceptsRemoteConfig)
+	version := func(v string) *protobufs.AgentDescription {
+		return &protobufs.AgentDescription{IdentifyingAttributes: []*protobufs.KeyValue{{Key: "service.version", Value: &protobufs.AnyValue{Value: &protobufs.AnyValue_StringValue{StringValue: v}}}}}
+	}
+	poll(t, client, endpoint, &protobufs.AgentToServer{InstanceUid: id[:], SequenceNum: 1, Capabilities: capabilities, AgentDescription: version("1")})
+	srv.agents.SetCustomConfigForAgent(id, configMap("first"), nil)
+	srv.agents.SetCustomConfigForAgent(id, configMap("second"), nil)
+
+	// A new description makes the server resend its cached config, "second",
+	// in the same response that delivers the queued "first".
+	response := poll(t, client, endpoint, &protobufs.AgentToServer{
+		InstanceUid: id[:], SequenceNum: 2, Capabilities: capabilities, AgentDescription: version("2"),
+		RemoteConfigStatus: &protobufs.RemoteConfigStatus{LastRemoteConfigHash: []byte("older")},
+	})
+	require.NotNil(t, response.RemoteConfig)
+	assert.Equal(t, "first", string(response.RemoteConfig.Config.ConfigMap[""].Body))
+
+	// The cache still holds "second", so editing back to "first" reaches the Agent.
+	srv.agents.SetCustomConfigForAgent(id, configMap("first"), nil)
+	var delivered []string
+	for seq := uint64(3); seq <= 5; seq++ {
+		response = poll(t, client, endpoint, &protobufs.AgentToServer{InstanceUid: id[:], SequenceNum: seq})
+		if response.RemoteConfig != nil {
+			delivered = append(delivered, string(response.RemoteConfig.Config.ConfigMap[""].Body))
+		}
+	}
+	assert.Equal(t, []string{"second", "first"}, delivered)
+}
+
+func TestHTTPRetriedRequestGetsSameResponse(t *testing.T) {
+	srv, endpoint := startTestServer(t)
+	client := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(client.CloseIdleConnections)
+	id := data.InstanceId([]byte("http-retry-agent"))
+	t.Cleanup(func() { srv.agents.RemoveHTTPAgent(id) })
+	poll(t, client, endpoint, &protobufs.AgentToServer{
+		InstanceUid: id[:], SequenceNum: 1,
+		Capabilities: uint64(protobufs.AgentCapabilities_AgentCapabilities_AcceptsRemoteConfig),
+	})
+	notify := make(chan struct{}, 1)
+	srv.agents.SetCustomConfigForAgent(id, configMap("retried-config"), notify)
+	message := &protobufs.CustomMessage{Capability: "example.test", Type: "after-config"}
+	srv.agents.SendCustomMessageToAgent(id, &protobufs.ServerToAgent{CustomMessage: message})
+
+	// The first response is lost, and the client sends the same request again.
+	request := &protobufs.AgentToServer{InstanceUid: id[:], SequenceNum: 2}
+	lost := poll(t, client, endpoint, request)
+	retried := poll(t, client, endpoint, request)
+	assert.True(t, proto.Equal(lost, retried))
+	require.NotNil(t, retried.RemoteConfig)
+	assert.Equal(t, "retried-config", string(retried.RemoteConfig.Config.ConfigMap[""].Body))
+	assert.Nil(t, retried.CustomMessage)
+	assert.Empty(t, notify, "a retry does not show that the config arrived")
+
+	response := poll(t, client, endpoint, &protobufs.AgentToServer{InstanceUid: id[:], SequenceNum: 3})
+	assert.Nil(t, response.RemoteConfig)
+	assert.True(t, proto.Equal(message, response.CustomMessage))
+	assert.Len(t, notify, 1, "the next request shows that the config arrived")
+}
+
+func TestHTTPErrorResponseLeavesQueue(t *testing.T) {
+	srv, endpoint := startTestServer(t)
+	client := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(client.CloseIdleConnections)
+	id := data.InstanceId([]byte("http-bad-csr-001"))
+	t.Cleanup(func() { srv.agents.RemoveHTTPAgent(id) })
+	poll(t, client, endpoint, &protobufs.AgentToServer{InstanceUid: id[:], SequenceNum: 1})
+	message := &protobufs.CustomMessage{Capability: "example.test", Type: "after-error"}
+	srv.agents.SendCustomMessageToAgent(id, &protobufs.ServerToAgent{CustomMessage: message})
+
+	response := poll(t, client, endpoint, &protobufs.AgentToServer{
+		InstanceUid: id[:], SequenceNum: 2,
+		ConnectionSettingsRequest: &protobufs.ConnectionSettingsRequest{Opamp: &protobufs.OpAMPConnectionSettingsRequest{
+			CertificateRequest: &protobufs.CertificateRequest{Csr: []byte("not a certificate request")},
+		}},
+	})
+	require.NotNil(t, response.ErrorResponse)
+	assert.Nil(t, response.CustomMessage)
+
+	response = poll(t, client, endpoint, &protobufs.AgentToServer{InstanceUid: id[:], SequenceNum: 3})
+	assert.True(t, proto.Equal(message, response.CustomMessage))
+}
+
+func TestHTTPAgentMovesToWebSocket(t *testing.T) {
+	srv, endpoint := startTestServer(t)
+	client := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(client.CloseIdleConnections)
+	id := data.InstanceId([]byte("http-then-ws-001"))
+	poll(t, client, endpoint, &protobufs.AgentToServer{
+		InstanceUid: id[:], SequenceNum: 1, Health: &protobufs.ComponentHealth{Healthy: true},
+	})
+	queued := &protobufs.CustomMessage{Capability: "example.test", Type: "queued"}
+	srv.agents.SendCustomMessageToAgent(id, &protobufs.ServerToAgent{CustomMessage: queued})
+
+	agent := dialWebSocketAgent(t, endpoint)
+	agent.write(&protobufs.AgentToServer{InstanceUid: id[:], SequenceNum: 2})
+	response := agent.read()
+	assert.Equal(t, serverCapabilities, response.Capabilities)
+	assert.True(t, proto.Equal(queued, response.CustomMessage), "deliver what was queued for the next poll")
+	assert.Equal(t, "Up", srv.agents.GetAgentReadonlyClone(id).HealthStatus())
+
+	pushed := &protobufs.CustomMessage{Capability: "example.test", Type: "pushed"}
+	srv.agents.SendCustomMessageToAgent(id, &protobufs.ServerToAgent{CustomMessage: pushed})
+	assert.True(t, proto.Equal(pushed, agent.read().CustomMessage))
+
+	require.NoError(t, agent.conn.Close())
+	require.Eventually(t, func() bool { return srv.agents.FindAgent(id) == nil }, time.Second, time.Millisecond)
+}
+
+func TestWebSocketAgentMovesToHTTP(t *testing.T) {
+	srv, endpoint := startTestServer(t)
+	agent := dialWebSocketAgent(t, endpoint)
+	id := data.InstanceId([]byte("ws-then-http-001"))
+	agent.write(&protobufs.AgentToServer{InstanceUid: id[:], SequenceNum: 1})
+	agent.read()
+
+	client := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(client.CloseIdleConnections)
+	t.Cleanup(func() { srv.agents.RemoveHTTPAgent(id) })
+	poll(t, client, endpoint, &protobufs.AgentToServer{InstanceUid: id[:], SequenceNum: 2})
+	require.NoError(t, agent.conn.Close())
+	assert.Never(t, func() bool { return srv.agents.FindAgent(id) == nil }, 200*time.Millisecond, time.Millisecond,
+		"closing the old WebSocket must not remove the Agent")
+
+	message := &protobufs.CustomMessage{Capability: "example.test", Type: "queued"}
+	srv.agents.SendCustomMessageToAgent(id, &protobufs.ServerToAgent{CustomMessage: message})
+	response := poll(t, client, endpoint, &protobufs.AgentToServer{InstanceUid: id[:], SequenceNum: 3})
+	assert.True(t, proto.Equal(message, response.CustomMessage))
 }
