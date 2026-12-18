@@ -11,6 +11,11 @@ import (
 // The ECDSA and RSA algorithms are FIPS 140-3 Approved. Ed25519 is
 // Approved only as of FIPS 186-5 and may be missing from validated
 // modules; FIPS deployments should confirm support or avoid it.
+//
+// ECDSA P-384 and ML-DSA-87 are the algorithms the specification
+// recommends (they are approved by CNSA 1.0 and CNSA 2.0 respectively).
+// ML-DSA-87 is post-quantum, and is supported only when built with Go 1.27
+// or later; with older toolchains it is reported as unsupported.
 type Algorithm uint8
 
 const (
@@ -24,6 +29,10 @@ const (
 	AlgorithmRSAPKCS1v15SHA256
 	// AlgorithmEd25519 is Ed25519, signing the payload directly.
 	AlgorithmEd25519
+	// AlgorithmMLDSA87 is ML-DSA-87 (FIPS 204), signing the payload
+	// directly (pure ML-DSA) with the context string
+	// "opamp-message-attestation-v1". It requires Go 1.27 or later.
+	AlgorithmMLDSA87
 )
 
 // String returns the canonical name of the algorithm.
@@ -37,6 +46,8 @@ func (a Algorithm) String() string {
 		return "RSA-PKCS1v15-SHA256"
 	case AlgorithmEd25519:
 		return "Ed25519"
+	case AlgorithmMLDSA87:
+		return "ML-DSA-87"
 	default:
 		return "unspecified"
 	}

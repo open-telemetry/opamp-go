@@ -16,12 +16,15 @@ import (
 
 const testHost = "opamp.example.com"
 
-var allAlgorithms = []Algorithm{
+// allAlgorithms lists every algorithm supported by this build: the
+// classical ones, plus ML-DSA-87 with Go 1.27 or later (see
+// mldsaAlgorithms in helpers_mldsa_test.go and helpers_nomldsa_test.go).
+var allAlgorithms = append([]Algorithm{
 	AlgorithmECDSAP256SHA256,
 	AlgorithmECDSAP384SHA384,
 	AlgorithmRSAPKCS1v15SHA256,
 	AlgorithmEd25519,
-}
+}, mldsaAlgorithms...)
 
 func newTestCA(t testing.TB, alg Algorithm) (*x509.Certificate, crypto.Signer) {
 	t.Helper()
