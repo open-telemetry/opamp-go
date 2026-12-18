@@ -68,7 +68,8 @@ type PackagesStateProvider interface {
 	CreatePackage(packageName string, typ protobufs.PackageType) error
 
 	// FileContentHash returns the content hash of the package file that exists locally.
-	// Returns (nil,nil) if package or package file is not found.
+	// Returns (nil,nil) if package or package file is not found, or if the installed
+	// package content is incomplete.
 	FileContentHash(packageName string) ([]byte, error)
 
 	// UpdateContent must create or update the package content file. The entire content
@@ -83,6 +84,9 @@ type PackagesStateProvider interface {
 	UpdateContent(ctx context.Context, packageName, downloadURL string, data io.Reader, contentHash, signature []byte) error
 
 	// DeletePackage deletes the package from the Agent's local storage.
+	// If deletion encounters an error and cleanup remains, Packages must
+	// continue to list the package. DeletePackage may be retried after
+	// an error and returns nil if the package has already been fully removed.
 	DeletePackage(packageName string) error
 
 	// LastReportedStatuses returns the value previously set via SetLastReportedStatuses.
