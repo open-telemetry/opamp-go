@@ -9,6 +9,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/madflojo/testcerts v1.5.0
 	github.com/stretchr/testify v1.12.1
+	go.uber.org/goleak v1.3.0
 	google.golang.org/protobuf v1.36.12
 )
 

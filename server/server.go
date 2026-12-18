@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"net"
 	"net/http"
+	"time"
 
 	"github.com/open-telemetry/opamp-go/server/types"
 	"github.com/open-telemetry/opamp-go/signing"
@@ -37,6 +38,15 @@ type Settings struct {
 	// for more details.
 	CustomCapabilities []string
 
+	// StoppedRetryAfter is the Retry-After value of the 503 response that the
+	// Server sends to WebSocket requests arriving after Stop, for example while
+	// an embedding http.Server is still draining. Lower values let agents
+	// reconnect sooner, e.g. to another server instance during a rolling deploy.
+	// The header carries whole seconds, so a positive value is rounded up to the
+	// next second. If zero or negative, the 503 response has no Retry-After
+	// header and agents use their own backoff. If nil, 30 seconds is used.
+	StoppedRetryAfter *time.Duration
+
 	// PayloadSigner, when non-nil, enables Message Attestation: on
 	// connections whose Agent requires payload trust verification, the
 	// Server advertises OffersPayloadTrustVerification and sends every
@@ -60,6 +70,18 @@ type Settings struct {
 	// context: a slow signature also delays reading the next message, and
 	// only the signer's own timeout bounds it.
 	PayloadSigner signing.Signer
+
+	// WebSocketPingInterval, if greater than zero, makes the Server send a WebSocket
+	// ping control frame to every connected Agent at this interval, so that broken
+	// connections (for example behind a load balancer) are detected and closed.
+	// If zero, no pings are sent and no read deadline is applied (default).
+	WebSocketPingInterval time.Duration
+
+	// WebSocketPongTimeout is how long the Server waits for any message or pong from
+	// the Agent before it considers the connection dead and closes it. It only applies
+	// when WebSocketPingInterval is set. If zero, or lower than 2 * WebSocketPingInterval,
+	// 2 * WebSocketPingInterval is used, so an idle Agent isn't cut off between pings.
+	WebSocketPongTimeout time.Duration
 }
 
 // StartSettings contains the settings for starting an OpAMP Server.

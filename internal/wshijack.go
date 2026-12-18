@@ -3,6 +3,7 @@ package internal
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"io"
 	"net"
 	"net/http"
@@ -23,6 +24,7 @@ type HijackRecorder struct {
 	validateCompression bool
 	maxMessageSize      int64
 	compressed          *wsCompressedReader
+	pingWriter          *wsServerPingWriter
 }
 
 // CanHijack reports whether w, or a writer in its Unwrap chain, implements
@@ -52,6 +54,14 @@ func NewHijackRecorder(w http.ResponseWriter) *HijackRecorder {
 func (h *HijackRecorder) ValidateCompression(maxMessageSize int64) {
 	h.validateCompression = true
 	h.maxMessageSize = maxMessageSize
+}
+
+// EnablePings returns a function that writes a Ping without waiting for a Pong.
+// Enable it before the handshake and call the returned function after it succeeds.
+// The caller must close the transport if a network write exceeds its deadline.
+func (h *HijackRecorder) EnablePings() func(context.Context) error {
+	h.pingWriter = &wsServerPingWriter{}
+	return h.pingWriter.ping
 }
 
 func (h *HijackRecorder) Header() http.Header {
@@ -113,6 +123,10 @@ func (h *HijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 				brw.Reader.Reset(upgraded)
 			}
 		}
+	}
+	if h.pingWriter != nil {
+		h.pingWriter.wire = conn
+		brw.Writer.Reset(h.pingWriter)
 	}
 	return upgraded, brw, nil
 }

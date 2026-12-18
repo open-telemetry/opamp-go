@@ -7,11 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"math"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/coder/websocket"
 	"google.golang.org/protobuf/proto"
@@ -25,6 +28,11 @@ import (
 var errAlreadyStarted = errors.New("already started")
 
 const (
+	// wsCloseFrameTimeout bounds the close handshake during Stop.
+	wsCloseFrameTimeout = time.Second
+	// defaultStoppedRetryAfter is used when Settings.StoppedRetryAfter is nil.
+	defaultStoppedRetryAfter = 30 * time.Second
+
 	defaultOpAMPPath      = "/v1/opamp"
 	headerContentType     = "Content-Type"
 	headerContentEncoding = "Content-Encoding"
@@ -51,6 +59,15 @@ type server struct {
 
 	// The network address Server is listening on. Nil if not started.
 	addr net.Addr
+
+	// Open WebSocket connections. http.Server.Shutdown does not close hijacked
+	// connections, so Stop closes these and waits for their handlers to return.
+	wsConnsMu      sync.Mutex
+	wsConns        map[*websocket.Conn]net.Conn
+	wsConnsStopped bool
+	// Replaced when the server is attached again after Stop, so a Stop that
+	// timed out while waiting cannot see Add on the WaitGroup it waits on.
+	wsConnsWg *sync.WaitGroup
 }
 
 var _ OpAMPServer = (*server)(nil)
@@ -72,7 +89,9 @@ func New(logger types.Logger) *server {
 	}
 
 	return &server{
-		logger: logger,
+		logger:    logger,
+		wsConns:   make(map[*websocket.Conn]net.Conn),
+		wsConnsWg: &sync.WaitGroup{},
 		gwPool: sync.Pool{
 			New: func() any {
 				return gzip.NewWriter(io.Discard)
@@ -88,6 +107,16 @@ func (s *server) Attach(settings Settings) (HTTPHandlerFunc, ConnContext, error)
 	s.wsAcceptOptions = &websocket.AcceptOptions{
 		CompressionMode: wsCompressionMode(settings.EnableCompression),
 	}
+	s.wsConnsMu.Lock()
+	if s.wsConnsStopped {
+		// The new WaitGroup also counts the previous one, so the next Stop
+		// waits for handlers that a timed-out Stop left running.
+		prev := s.wsConnsWg
+		s.wsConnsWg = &sync.WaitGroup{}
+		s.wsConnsWg.Go(prev.Wait)
+		s.wsConnsStopped = false
+	}
+	s.wsConnsMu.Unlock()
 	return s.httpHandler, contextWithConn, nil
 }
 
@@ -186,22 +215,101 @@ func (s *server) startHttpServer(listenAddr string, listener net.Listener, serve
 }
 
 func (s *server) Stop(ctx context.Context) error {
+	var err error
 	if s.httpServer != nil {
 		defer func() { s.httpServer = nil }()
-		// This stops accepting new connections. TODO: close existing
-		// connections and wait them to be terminated.
-		err := s.httpServer.Shutdown(ctx)
-		if err != nil {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-			s.httpServerServeWg.Wait()
+		// This stops accepting new connections and closes plain HTTP connections.
+		err = s.httpServer.Shutdown(ctx)
+		if err == nil {
+			select {
+			case <-ctx.Done():
+				err = ctx.Err()
+			default:
+				s.httpServerServeWg.Wait()
+			}
 		}
 	}
-	return nil
+	// Close WebSockets even if Shutdown failed, or they stay open after Stop.
+	return errors.Join(err, s.closeWSConnections(ctx))
+}
+
+// closeWSConnections closes all open WebSocket connections and waits until
+// their handlers return. Connections upgraded after this are closed right away.
+func (s *server) closeWSConnections(ctx context.Context) error {
+	s.wsConnsMu.Lock()
+	s.wsConnsStopped = true
+	conns := maps.Clone(s.wsConns)
+	wg := s.wsConnsWg
+	s.wsConnsMu.Unlock()
+
+	// Close outside the lock and concurrently: each close handshake can
+	// block for up to wsCloseFrameTimeout on a slow peer, so a serial loop
+	// would delay Stop past ctx. Closes still pending when ctx expires
+	// finish in the background within wsCloseFrameTimeout.
+	for conn, transport := range conns {
+		go closeWSConnection(conn, transport)
+	}
+
+	// If ctx expires first, this goroutine exits once the handlers return.
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// closeWSConnection sends Going Away. Close also waits for the peer's reply,
+// so close the transport if either the write or the reply stalls.
+func closeWSConnection(conn *websocket.Conn, transport net.Conn) {
+	timer := time.AfterFunc(wsCloseFrameTimeout, func() { closeWSTransport(transport) })
+	defer timer.Stop()
+	_ = conn.Close(websocket.StatusGoingAway, "server stopping")
+}
+
+// stoppedRetryAfterHeader returns the Retry-After value for d, or "" if the
+// header should be omitted. See Settings.StoppedRetryAfter.
+func stoppedRetryAfterHeader(d *time.Duration) string {
+	retryAfter := defaultStoppedRetryAfter
+	if d != nil {
+		retryAfter = *d
+	}
+	if retryAfter <= 0 {
+		return ""
+	}
+	return strconv.FormatInt(int64(math.Ceil(retryAfter.Seconds())), 10)
+}
+
+func (s *server) wsStopped() bool {
+	s.wsConnsMu.Lock()
+	defer s.wsConnsMu.Unlock()
+	return s.wsConnsStopped
+}
+
+// trackWSConnection registers conn so that Stop can close it. It returns nil
+// if the server is stopped, in which case the caller must close conn.
+// Otherwise the caller passes the returned WaitGroup to untrackWSConnection.
+func (s *server) trackWSConnection(conn *websocket.Conn, transport net.Conn) *sync.WaitGroup {
+	s.wsConnsMu.Lock()
+	defer s.wsConnsMu.Unlock()
+	if s.wsConnsStopped {
+		return nil
+	}
+	s.wsConns[conn] = transport
+	s.wsConnsWg.Add(1)
+	return s.wsConnsWg
+}
+
+func (s *server) untrackWSConnection(conn *websocket.Conn, wg *sync.WaitGroup) {
+	s.wsConnsMu.Lock()
+	delete(s.wsConns, conn)
+	s.wsConnsMu.Unlock()
+	wg.Done()
 }
 
 func (s *server) Addr() net.Addr {
@@ -232,6 +340,16 @@ func (s *server) httpHandler(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	// In Attach mode the embedding HTTP server can keep routing requests
+	// here after Stop. Ask the agent to back off before trying again.
+	if s.wsStopped() {
+		if v := stoppedRetryAfterHeader(s.settings.StoppedRetryAfter); v != "" {
+			w.Header().Set("Retry-After", v)
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+
 	// No, it is a WebSocket. Upgrade it. Record the hijacked network
 	// connection, as the WebSocket library does not expose it.
 	hijackRecorder := internal.NewHijackRecorder(w)
@@ -242,15 +360,42 @@ func (s *server) httpHandler(w http.ResponseWriter, req *http.Request) {
 		}
 		acceptWriter = hijackRecorder
 	}
-	conn, err := websocket.Accept(acceptWriter, req, s.wsAcceptOptions)
+	opts := s.wsAcceptOptions
+	var keepalive *wsKeepalive
+	if interval := s.settings.WebSocketPingInterval; interval > 0 {
+		timeout, raised := wsKeepaliveTimeout(interval, s.settings.WebSocketPongTimeout)
+		if raised {
+			s.logger.Debugf(req.Context(), "WebSocketPongTimeout %v is below 2 * WebSocketPingInterval, using %v",
+				s.settings.WebSocketPongTimeout, timeout)
+		}
+		keepalive = &wsKeepalive{interval: interval, timeout: timeout, ping: hijackRecorder.EnablePings()}
+		optsWithKeepalive := *opts
+		setWSKeepaliveCallbacks(&optsWithKeepalive, keepalive.extendReadDeadline)
+		opts = &optsWithKeepalive
+	}
+	conn, err := websocket.Accept(acceptWriter, req, opts)
 	if err != nil {
 		s.logger.Errorf(req.Context(), "Cannot upgrade HTTP connection to WebSocket: %v", err)
 		return
 	}
 
+	transport, checkCompression := hijackRecorder.Conn(), hijackRecorder.CompressionCheck()
+	if keepalive != nil {
+		keepalive.conn = transport
+	}
+	// Stop can still run between the check above and here.
+	wg := s.trackWSConnection(conn, transport)
+	if wg == nil {
+		closeWSConnection(conn, transport)
+		return
+	}
+
 	// Return from this func to reduce memory usage.
 	// Handle the connection on a separate goroutine.
-	go s.handleWSConnection(req.Context(), conn, hijackRecorder.Conn(), hijackRecorder.CompressionCheck(), &connectionCallbacks)
+	go func() {
+		defer s.untrackWSConnection(conn, wg)
+		s.handleWSConnection(req.Context(), conn, transport, checkCompression, keepalive, &connectionCallbacks)
+	}()
 }
 
 // wsCompressionMode returns the WebSocket compression mode for the
@@ -262,7 +407,7 @@ func wsCompressionMode(enableCompression bool) websocket.CompressionMode {
 	return websocket.CompressionDisabled
 }
 
-func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Conn, netConn net.Conn, checkCompression func(uint64) error, connectionCallbacks *serverTypes.ConnectionCallbacks) {
+func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Conn, netConn net.Conn, checkCompression func(uint64) error, keepalive *wsKeepalive, connectionCallbacks *serverTypes.ConnectionCallbacks) {
 	wsConn.SetReadLimit(internal.WSReadLimit(s.settings.MaxMessageSize))
 	agentConn := newWSConnection(wsConn, netConn, s.settings.MaxMessageSize, s.settings.PayloadSigner != nil)
 
@@ -281,6 +426,12 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 
 		connectionCallbacks.OnConnectionClose(agentConn)
 	}()
+	if keepalive != nil {
+		stop := keepalive.start(func(err error) {
+			s.logger.Errorf(context.Background(), "Cannot send a WebSocket ping, closing the connection: %v", err)
+		})
+		defer stop()
+	}
 
 	connectionCallbacks.OnConnected(reqCtx, agentConn)
 
@@ -294,6 +445,12 @@ func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Co
 	for {
 		msgContext := context.Background() // reqContext is cancelled when the ServerHTTP method is returned, for WebSockets connections this happens before this loop even starts.
 		request := protobufs.AgentToServer{}
+
+		// Refresh the deadline right before reading, so time spent processing the
+		// previous message doesn't count against the peer.
+		if keepalive != nil {
+			keepalive.extendReadDeadline()
+		}
 
 		// Block until the next message can be read.
 		mt, msgBytes, err := readWSMessage(msgContext, wsConn, &reader)
