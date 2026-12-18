@@ -33,9 +33,13 @@ type wsReceiver struct {
 
 	// Why the loop exited; set before stopped is closed, so read only after
 	// <-IsStopped(). connectionError is an abnormal close with attestation
-	// enabled, which usually means the server cannot sign.
+	// enabled, which usually means the server cannot sign. unavailable is an
+	// UNAVAILABLE response without RetryInfo, and afterResponse means another
+	// response preceded it.
 	attestationFailure bool
 	connectionError    bool
+	unavailable        bool
+	afterResponse      bool
 }
 
 // NewWSReceiver creates a new Receiver that uses WebSocket to receive
@@ -106,6 +110,18 @@ func (r *wsReceiver) WasConnectionError() bool {
 	return r.connectionError
 }
 
+// WasUnavailable reports whether the server sent an UNAVAILABLE response
+// without RetryInfo. Only valid after <-IsStopped() returns.
+func (r *wsReceiver) WasUnavailable() bool {
+	return r.unavailable
+}
+
+// WasUnavailableAfterResponse reports whether another response preceded that
+// UNAVAILABLE response. Only valid after <-IsStopped() returns.
+func (r *wsReceiver) WasUnavailableAfterResponse() bool {
+	return r.afterResponse
+}
+
 // RetryAfter must be called after IsStopped is closed.
 func (r *wsReceiver) RetryAfter() time.Duration {
 	return r.retryAfter.Duration
@@ -120,6 +136,8 @@ func (r *wsReceiver) ReceiverLoop(ctx context.Context) {
 	}
 
 	defer func() { close(r.stopped) }()
+
+	responded := false
 
 	for {
 		select {
@@ -160,15 +178,21 @@ func (r *wsReceiver) ReceiverLoop(ctx context.Context) {
 					}
 					return
 				}
-				if r.retryAfter.Defined {
+				if r.retryAfter.Defined || r.unavailable {
 					// Keep reading for the WebSocket close handshake.
 					continue
 				}
 
-				r.retryAfter = r.processor.ProcessReceivedMessage(ctx, res.message)
-				if r.retryAfter.Defined && r.onThrottle != nil {
-					r.onThrottle()
+				var unavailable bool
+				r.retryAfter, unavailable = r.processor.ProcessReceivedMessage(ctx, res.message)
+				if unavailable {
+					r.unavailable = !r.retryAfter.Defined
+					r.afterResponse = responded
+					if r.onThrottle != nil {
+						r.onThrottle()
+					}
 				}
+				responded = true
 			}
 		}
 	}
