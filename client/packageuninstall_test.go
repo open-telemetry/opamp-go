@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -67,7 +68,7 @@ func TestPackageUninstallStatuses(t *testing.T) {
 				}()
 
 				failFirst := true
-				deleteErr := errors.New("permission denied: /private/package1")
+				deleteErr := errors.New("permission denied")
 				store := &uninstallTestStore{
 					InMemPackagesStore: internal.NewInMemPackagesStore(),
 					beforeDelete: func(name string) error {
@@ -83,6 +84,7 @@ func TestPackageUninstallStatuses(t *testing.T) {
 				require.NoError(t, store.SetPackageState("package1", types.PackageState{
 					Exists: true, Type: original.Type, Hash: original.Hash, Version: original.Version,
 				}))
+				require.NoError(t, store.UpdateContent(t.Context(), "package1", "", strings.NewReader("installed content"), original.File.ContentHash, nil))
 				require.NoError(t, store.CreatePackage("package2", original.Type))
 				require.NoError(t, store.SetAllPackagesHash(installed.AllPackagesHash))
 

@@ -132,8 +132,9 @@ func (s *packagesSyncer) doSync(ctx context.Context) {
 		return
 	}
 	// A failed uninstall leaves the last successful hash unchanged. If the server
-	// restores that offer, process it even though its hash matches the saved hash.
-	if bytes.Equal(hash, s.available.AllPackagesHash) && !s.hasUninstallFailure() {
+	// restores that offer, the hash matches even if reinstalling a package fails.
+	// Keep retrying while there are failures or interrupted operations to resolve.
+	if bytes.Equal(hash, s.available.AllPackagesHash) && !s.hasPackageFailureToRetry() {
 		s.logger.Debugf(ctx, "All packages are already up to date.")
 		return
 	}
@@ -164,10 +165,18 @@ func (s *packagesSyncer) doSync(ctx context.Context) {
 	_ = s.reportStatuses(ctx, true)
 }
 
-func (s *packagesSyncer) hasUninstallFailure() bool {
-	for _, status := range s.statuses.Packages {
-		if status.GetStatus() == protobufs.PackageStatusEnum_PackageStatusEnum_UninstallFailed {
+func (s *packagesSyncer) hasPackageFailureToRetry() bool {
+	for name, status := range s.statuses.Packages {
+		switch status.GetStatus() {
+		case protobufs.PackageStatusEnum_PackageStatusEnum_Uninstalling,
+			protobufs.PackageStatusEnum_PackageStatusEnum_UninstallFailed:
 			return true
+		case protobufs.PackageStatusEnum_PackageStatusEnum_InstallFailed,
+			protobufs.PackageStatusEnum_PackageStatusEnum_Installing,
+			protobufs.PackageStatusEnum_PackageStatusEnum_Downloading:
+			if _, offered := s.available.Packages[name]; offered {
+				return true
+			}
 		}
 	}
 	return false
@@ -201,9 +210,9 @@ func (s *packagesSyncer) syncPackage(
 
 	mustCreate := !pkgLocal.Exists
 	if pkgLocal.Exists {
-		if bytes.Equal(pkgLocal.Hash, pkgAvail.Hash) {
+		if status.Status == protobufs.PackageStatusEnum_PackageStatusEnum_Installed &&
+			bytes.Equal(pkgLocal.Hash, pkgAvail.Hash) {
 			// Clear any stale failures now that the local package matches the offer.
-			status.Status = protobufs.PackageStatusEnum_PackageStatusEnum_Installed
 			status.ErrorMessage = ""
 			status.AgentHasHash = pkgLocal.Hash
 			status.AgentHasVersion = pkgLocal.Version
@@ -223,9 +232,10 @@ func (s *packagesSyncer) syncPackage(
 		}
 	}
 
-	// When the server re-offers a package after a failed uninstall,
+	// When the server re-offers a package after a failed or interrupted uninstall,
 	// update its status for the new install attempt.
-	if status.Status == protobufs.PackageStatusEnum_PackageStatusEnum_UninstallFailed {
+	if status.Status == protobufs.PackageStatusEnum_PackageStatusEnum_UninstallFailed ||
+		status.Status == protobufs.PackageStatusEnum_PackageStatusEnum_Uninstalling {
 		status.ErrorMessage = ""
 		if mustCreate {
 			status.AgentHasVersion = ""
@@ -389,27 +399,28 @@ func (s *packagesSyncer) deleteUnneededLocalPackages(ctx context.Context) bool {
 		return true
 	}
 
-	failed := false
+	failedUninstalls := make(map[string]struct{})
 	for _, localPkg := range localPackages {
 		// Do we have a package that is not offered?
 		if _, offered := s.available.Packages[localPkg]; !offered {
 			if err := s.uninstallPackage(ctx, localPkg); err != nil {
 				s.logger.Errorf(ctx, "Cannot uninstall package %s: %v", localPkg, err)
-				failed = true
+				failedUninstalls[localPkg] = struct{}{}
 			}
 		}
 	}
 
 	// Remove stale status entries for unoffered packages that the uninstall loop
-	// did not encounter. Keep entries for failed uninstalls.
-	for name, status := range s.statuses.Packages {
-		if _, offered := s.available.Packages[name]; !offered &&
-			status.GetStatus() != protobufs.PackageStatusEnum_PackageStatusEnum_UninstallFailed {
+	// did not encounter. Keep entries for uninstalls that failed on this pass.
+	for name := range s.statuses.Packages {
+		_, offered := s.available.Packages[name]
+		_, failed := failedUninstalls[name]
+		if !offered && !failed {
 			delete(s.statuses.Packages, name)
 		}
 	}
 
-	return failed
+	return len(failedUninstalls) != 0
 }
 
 func (s *packagesSyncer) uninstallPackage(ctx context.Context, pkgName string) error {

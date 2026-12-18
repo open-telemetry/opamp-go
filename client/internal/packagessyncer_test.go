@@ -189,10 +189,13 @@ func (s *packageStateErrorStore) SetPackageState(name string, state types.Packag
 
 func TestPackageSyncerReportsPackageStateError(t *testing.T) {
 	const name = "my-addon"
+	const content = "installed package content"
+	contentHash := sha256.Sum256([]byte(content))
 	offer := &protobufs.PackageAvailable{
 		Type:    protobufs.PackageType_PackageType_Addon,
 		Version: "2.0.0",
 		Hash:    []byte("offered package hash"),
+		File:    &protobufs.DownloadableFile{ContentHash: contentHash[:]},
 	}
 	lookupErr := errors.New("provider lookup failed")
 	wantError := "cannot read state for package " + name + ": " + lookupErr.Error()
@@ -216,6 +219,7 @@ func TestPackageSyncerReportsPackageStateError(t *testing.T) {
 				Version: "2.0.0+local",
 			}
 			require.NoError(t, store.SetPackageState(name, local))
+			require.NoError(t, store.UpdateContent(t.Context(), name, "", strings.NewReader(content), contentHash[:], nil))
 			statuses := &protobufs.PackageStatuses{Packages: map[string]*protobufs.PackageStatus{}}
 			if tc.oldVersion != "" {
 				statuses.Packages[name] = &protobufs.PackageStatus{
@@ -228,9 +232,10 @@ func TestPackageSyncerReportsPackageStateError(t *testing.T) {
 				}
 			}
 			s := &packagesSyncer{
-				logger:     &internal.NopLogger{},
-				localState: store,
-				statuses:   statuses,
+				logger:            &internal.NopLogger{},
+				localState:        store,
+				clientSyncedState: &ClientSyncedState{},
+				statuses:          statuses,
 			}
 
 			require.EqualError(t, s.syncPackage(t.Context(), name, offer), wantError)
@@ -250,7 +255,7 @@ func TestPackageSyncerReportsPackageStateError(t *testing.T) {
 			require.NotNil(t, status)
 			assert.Equal(t, protobufs.PackageStatusEnum_PackageStatusEnum_Installed, status.Status)
 			assert.Empty(t, status.ErrorMessage)
-			assert.Equal(t, local.Version, status.AgentHasVersion)
+			assert.Equal(t, offer.Version, status.AgentHasVersion)
 			assert.Equal(t, local.Hash, status.AgentHasHash)
 		})
 	}
@@ -428,6 +433,7 @@ func (l *packageSyncErrorLog) Errorf(_ context.Context, format string, args ...i
 }
 
 func TestPackageSyncerReportsEachUninstallFailure(t *testing.T) {
+	const removedPackage = "already removed"
 	oldHash := []byte("last successful offer")
 	newHash := []byte("withdrawn packages")
 	packages := []string{"package1", "package2"}
@@ -457,6 +463,14 @@ func TestPackageSyncerReportsEachUninstallFailure(t *testing.T) {
 			for _, name := range packages {
 				require.NoError(t, store.CreatePackage(name, protobufs.PackageType_PackageType_TopLevel))
 			}
+			require.NoError(t, store.SetLastReportedStatuses(&protobufs.PackageStatuses{
+				Packages: map[string]*protobufs.PackageStatus{
+					removedPackage: {
+						Name:   removedPackage,
+						Status: protobufs.PackageStatusEnum_PackageStatusEnum_UninstallFailed,
+					},
+				},
+			}))
 
 			logger := &packageSyncErrorLog{}
 			s := &packagesSyncer{
@@ -476,7 +490,13 @@ func TestPackageSyncerReportsEachUninstallFailure(t *testing.T) {
 			}
 
 			reported := s.clientSyncedState.PackageStatuses()
-			require.Len(t, reported.GetPackages(), len(tc.wantFailures))
+			if tc.listErr == nil {
+				assert.NotContains(t, reported.GetPackages(), removedPackage)
+				require.Len(t, reported.GetPackages(), len(tc.wantFailures))
+			} else {
+				assert.Contains(t, reported.GetPackages(), removedPackage)
+				require.Len(t, reported.GetPackages(), 1)
+			}
 			assert.Equal(t, len(tc.wantFailures), store.deleteCalls)
 			assert.Equal(t, newHash, reported.GetServerProvidedAllPackagesHash())
 			for _, name := range tc.wantFailures {
@@ -503,7 +523,7 @@ func (s *reofferPackageStore) FileContentHash(name string) ([]byte, error) {
 	return s.InMemPackagesStore.FileContentHash(name)
 }
 
-func TestPackageSyncerReportsInstallingOnReofferAfterUninstallFailure(t *testing.T) {
+func TestPackageSyncerReportsInstallingOnReofferAfterUninstall(t *testing.T) {
 	const name = "package1"
 	const content = "cached package content"
 	contentHash := sha256.Sum256([]byte(content))
@@ -513,48 +533,175 @@ func TestPackageSyncerReportsInstallingOnReofferAfterUninstallFailure(t *testing
 		Hash:    []byte("new package hash"),
 		File:    &protobufs.DownloadableFile{ContentHash: contentHash[:]},
 	}
-	for _, tc := range []struct {
-		name  string
-		local types.PackageState
-	}{
-		{
-			name: "package still exists",
-			local: types.PackageState{
-				Exists: true, Type: offer.Type, Version: "1.0.0", Hash: []byte("local package hash"),
+	for _, status := range []protobufs.PackageStatusEnum{
+		protobufs.PackageStatusEnum_PackageStatusEnum_UninstallFailed,
+		protobufs.PackageStatusEnum_PackageStatusEnum_Uninstalling,
+	} {
+		t.Run(status.String(), func(t *testing.T) {
+			for _, tc := range []struct {
+				name  string
+				local types.PackageState
+			}{
+				{name: "package still exists", local: types.PackageState{
+					Exists: true, Type: offer.Type, Version: offer.Version, Hash: offer.Hash,
+				}},
+				{name: "package needs creation"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					store := &reofferPackageStore{InMemPackagesStore: NewInMemPackagesStore(), clientState: &ClientSyncedState{}}
+					if tc.local.Exists {
+						require.NoError(t, store.SetPackageState(name, tc.local))
+					}
+					require.NoError(t, store.UpdateContent(t.Context(), name, "", strings.NewReader(content), contentHash[:], nil))
+					s := &packagesSyncer{
+						logger:            &internal.NopLogger{},
+						localState:        store,
+						clientSyncedState: store.clientState,
+						statuses: &protobufs.PackageStatuses{Packages: map[string]*protobufs.PackageStatus{
+							name: {
+								Name:            name,
+								Status:          status,
+								AgentHasVersion: "0.9.0",
+								AgentHasHash:    []byte("previously reported hash"),
+								ErrorMessage:    "delete failed",
+							},
+						}},
+					}
+
+					require.NoError(t, s.syncPackage(t.Context(), name, offer))
+					progress := store.installing
+					require.NotNil(t, progress)
+					assert.Equal(t, protobufs.PackageStatusEnum_PackageStatusEnum_Installing, progress.GetStatus())
+					assert.Empty(t, progress.GetErrorMessage())
+					assert.Equal(t, tc.local.Version, progress.GetAgentHasVersion())
+					assert.Equal(t, tc.local.Hash, progress.GetAgentHasHash())
+					assert.Equal(t, offer.Version, progress.GetServerOfferedVersion())
+					assert.Equal(t, offer.Hash, progress.GetServerOfferedHash())
+				})
+			}
+		})
+	}
+}
+
+func TestPackageSyncerRetriesFailedReofferOfLastSuccessfulOffer(t *testing.T) {
+	const name = "package1"
+	content := []byte("reinstalled package content")
+	contentHash := sha256.Sum256(content)
+	server, url := createTestHTTPServer(t, content)
+	state := types.PackageState{Exists: true, Version: "1.0.0", Hash: []byte("installed package hash")}
+	offer := &protobufs.PackagesAvailable{
+		AllPackagesHash: []byte("last successful offer"),
+		Packages: map[string]*protobufs.PackageAvailable{
+			name: {
+				Version: state.Version,
+				Hash:    state.Hash,
+				File:    &protobufs.DownloadableFile{DownloadUrl: url, ContentHash: contentHash[:]},
 			},
 		},
-		{name: "package needs creation"},
+	}
+	store := &packageStateErrorStore{InMemPackagesStore: NewInMemPackagesStore()}
+	require.NoError(t, store.SetPackageState(name, state))
+	require.NoError(t, store.SetAllPackagesHash(offer.AllPackagesHash))
+	require.NoError(t, store.SetLastReportedStatuses(&protobufs.PackageStatuses{
+		Packages: map[string]*protobufs.PackageStatus{
+			name: {Name: name, Status: protobufs.PackageStatusEnum_PackageStatusEnum_UninstallFailed},
+		},
+	}))
+
+	syncOffer := func() *protobufs.PackageStatus {
+		s, err := NewPackagesSyncer(&internal.NopLogger{}, offer, nil, &ClientSyncedState{}, store, &sync.Mutex{}, time.Second,
+			func(context.Context, *protobufs.DownloadableFile) (*http.Client, error) {
+				return server.Client(), nil
+			})
+		require.NoError(t, err)
+		require.NoError(t, s.Sync(t.Context()))
+		<-s.Done()
+		statuses, err := store.LastReportedStatuses()
+		require.NoError(t, err)
+		return statuses.GetPackages()[name]
+	}
+
+	store.lookupErr = errors.New("package state temporarily unavailable")
+	status := syncOffer()
+	require.Equal(t, protobufs.PackageStatusEnum_PackageStatusEnum_InstallFailed, status.GetStatus())
+	require.Contains(t, status.GetErrorMessage(), store.lookupErr.Error())
+
+	store.lookupErr = nil
+	status = syncOffer()
+	assert.Equal(t, protobufs.PackageStatusEnum_PackageStatusEnum_Installed, status.GetStatus())
+	assert.Empty(t, status.GetErrorMessage())
+	assert.Equal(t, content, store.GetContent()[name])
+}
+
+func TestPackageSyncerResumesInterruptedOperations(t *testing.T) {
+	const name = "package1"
+	content := []byte("restored package content")
+	contentHash := sha256.Sum256(content)
+	server, url := createTestHTTPServer(t, content)
+	oldHash := []byte("last successful offer")
+	local := types.PackageState{Exists: true, Version: "1.0.0", Hash: []byte("installed package hash")}
+	for _, tc := range []struct {
+		name    string
+		reoffer bool
+		status  protobufs.PackageStatusEnum
+	}{
+		{name: "still withdrawn", status: protobufs.PackageStatusEnum_PackageStatusEnum_Uninstalling},
+		{name: "original offer restored", reoffer: true, status: protobufs.PackageStatusEnum_PackageStatusEnum_Uninstalling},
+		{name: "interrupted reinstall while installing", reoffer: true, status: protobufs.PackageStatusEnum_PackageStatusEnum_Installing},
+		{name: "interrupted reinstall while downloading", reoffer: true, status: protobufs.PackageStatusEnum_PackageStatusEnum_Downloading},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			store := &reofferPackageStore{InMemPackagesStore: NewInMemPackagesStore(), clientState: &ClientSyncedState{}}
-			if tc.local.Exists {
-				require.NoError(t, store.SetPackageState(name, tc.local))
+			store := NewInMemPackagesStore()
+			require.NoError(t, store.SetPackageState(name, local))
+			require.NoError(t, store.SetAllPackagesHash(oldHash))
+			// Content is missing after an interrupted uninstall or reinstall, but metadata remains.
+			require.NoError(t, store.SetLastReportedStatuses(&protobufs.PackageStatuses{
+				Packages: map[string]*protobufs.PackageStatus{
+					name: {Name: name, Status: tc.status,
+						AgentHasVersion: local.Version, AgentHasHash: local.Hash},
+				},
+			}))
+			offer := &protobufs.PackagesAvailable{AllPackagesHash: []byte("withdrawn offer")}
+			if tc.reoffer {
+				offer.AllPackagesHash = oldHash
+				offer.Packages = map[string]*protobufs.PackageAvailable{
+					name: {Version: local.Version, Hash: local.Hash,
+						File: &protobufs.DownloadableFile{DownloadUrl: url, ContentHash: contentHash[:]}},
+				}
 			}
-			require.NoError(t, store.UpdateContent(t.Context(), name, "", strings.NewReader(content), contentHash[:], nil))
-			s := &packagesSyncer{
-				logger:            &internal.NopLogger{},
-				localState:        store,
-				clientSyncedState: store.clientState,
-				statuses: &protobufs.PackageStatuses{Packages: map[string]*protobufs.PackageStatus{
-					name: {
-						Name:            name,
-						Status:          protobufs.PackageStatusEnum_PackageStatusEnum_UninstallFailed,
-						AgentHasVersion: "0.9.0",
-						AgentHasHash:    []byte("previously reported hash"),
-						ErrorMessage:    "delete failed",
-					},
-				}},
+			s, err := NewPackagesSyncer(&internal.NopLogger{}, offer, nil, &ClientSyncedState{}, store, &sync.Mutex{}, time.Second,
+				func(context.Context, *protobufs.DownloadableFile) (*http.Client, error) {
+					return server.Client(), nil
+				})
+			require.NoError(t, err)
+			require.NoError(t, s.Sync(t.Context()))
+			select {
+			case <-s.Done():
+			case <-time.After(5 * time.Second):
+				t.Fatal("package sync did not complete")
 			}
-
-			require.NoError(t, s.syncPackage(t.Context(), name, offer))
-			progress := store.installing
-			require.NotNil(t, progress)
-			assert.Equal(t, protobufs.PackageStatusEnum_PackageStatusEnum_Installing, progress.GetStatus())
-			assert.Empty(t, progress.GetErrorMessage())
-			assert.Equal(t, tc.local.Version, progress.GetAgentHasVersion())
-			assert.Equal(t, tc.local.Hash, progress.GetAgentHasHash())
-			assert.Equal(t, offer.Version, progress.GetServerOfferedVersion())
-			assert.Equal(t, offer.Hash, progress.GetServerOfferedHash())
+			statuses, err := store.LastReportedStatuses()
+			require.NoError(t, err)
+			state, err := store.PackageState(name)
+			require.NoError(t, err)
+			assert.Equal(t, tc.reoffer, state.Exists)
+			if tc.reoffer {
+				status := statuses.GetPackages()[name]
+				require.NotNil(t, status)
+				assert.Equal(t, protobufs.PackageStatusEnum_PackageStatusEnum_Installed, status.GetStatus())
+				assert.Empty(t, status.GetErrorMessage())
+				assert.Equal(t, local.Version, status.GetAgentHasVersion())
+				assert.Equal(t, local.Hash, status.GetAgentHasHash())
+				assert.Equal(t, content, store.GetContent()[name])
+			} else {
+				assert.Empty(t, statuses.GetPackages())
+				packages, err := store.Packages()
+				require.NoError(t, err)
+				assert.Empty(t, packages)
+			}
+			hash, err := store.AllPackagesHash()
+			require.NoError(t, err)
+			assert.Equal(t, offer.AllPackagesHash, hash)
 		})
 	}
 }
