@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"strconv"
@@ -26,6 +27,11 @@ import (
 var errAlreadyStarted = errors.New("already started")
 
 const (
+	// wsCloseFrameTimeout bounds the close frame write during Stop.
+	wsCloseFrameTimeout = time.Second
+	// defaultStoppedRetryAfter is used when Settings.StoppedRetryAfter is nil.
+	defaultStoppedRetryAfter = 30 * time.Second
+
 	defaultOpAMPPath      = "/v1/opamp"
 	headerContentType     = "Content-Type"
 	headerContentEncoding = "Content-Encoding"
@@ -52,6 +58,15 @@ type server struct {
 
 	// The network address Server is listening on. Nil if not started.
 	addr net.Addr
+
+	// Open WebSocket connections. http.Server.Shutdown does not close hijacked
+	// connections, so Stop closes these and waits for their handlers to return.
+	wsConnsMu      sync.Mutex
+	wsConns        map[*websocket.Conn]struct{}
+	wsConnsStopped bool
+	// Replaced when the server is attached again after Stop, so a Stop that
+	// timed out while waiting cannot see Add on the WaitGroup it waits on.
+	wsConnsWg *sync.WaitGroup
 }
 
 var _ OpAMPServer = (*server)(nil)
@@ -73,7 +88,9 @@ func New(logger types.Logger) *server {
 	}
 
 	return &server{
-		logger: logger,
+		logger:    logger,
+		wsConns:   map[*websocket.Conn]struct{}{},
+		wsConnsWg: &sync.WaitGroup{},
 		gwPool: sync.Pool{
 			New: func() any {
 				return gzip.NewWriter(io.Discard)
@@ -89,6 +106,16 @@ func (s *server) Attach(settings Settings) (HTTPHandlerFunc, ConnContext, error)
 	s.wsUpgrader = websocket.Upgrader{
 		EnableCompression: settings.EnableCompression,
 	}
+	s.wsConnsMu.Lock()
+	if s.wsConnsStopped {
+		// The new WaitGroup also counts the previous one, so the next Stop
+		// waits for handlers that a timed-out Stop left running.
+		prev := s.wsConnsWg
+		s.wsConnsWg = &sync.WaitGroup{}
+		s.wsConnsWg.Go(prev.Wait)
+		s.wsConnsStopped = false
+	}
+	s.wsConnsMu.Unlock()
 	return s.httpHandler, contextWithConn, nil
 }
 
@@ -187,22 +214,105 @@ func (s *server) startHttpServer(listenAddr string, listener net.Listener, serve
 }
 
 func (s *server) Stop(ctx context.Context) error {
+	var err error
 	if s.httpServer != nil {
 		defer func() { s.httpServer = nil }()
-		// This stops accepting new connections. TODO: close existing
-		// connections and wait them to be terminated.
-		err := s.httpServer.Shutdown(ctx)
-		if err != nil {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-			s.httpServerServeWg.Wait()
+		// This stops accepting new connections and closes plain HTTP connections.
+		err = s.httpServer.Shutdown(ctx)
+		if err == nil {
+			select {
+			case <-ctx.Done():
+				err = ctx.Err()
+			default:
+				s.httpServerServeWg.Wait()
+			}
 		}
 	}
-	return nil
+	// Close WebSockets even if Shutdown failed, or they stay open after Stop.
+	return errors.Join(err, s.closeWSConnections(ctx))
+}
+
+// closeWSConnections closes all open WebSocket connections and waits until
+// their handlers return. Connections upgraded after this are closed right away.
+func (s *server) closeWSConnections(ctx context.Context) error {
+	s.wsConnsMu.Lock()
+	s.wsConnsStopped = true
+	conns := make([]*websocket.Conn, 0, len(s.wsConns))
+	for conn := range s.wsConns {
+		conns = append(conns, conn)
+	}
+	wg := s.wsConnsWg
+	s.wsConnsMu.Unlock()
+
+	// Close outside the lock and concurrently: each close frame write can
+	// block for up to wsCloseFrameTimeout on a slow peer, so a serial loop
+	// would delay Stop past ctx. Closes still pending when ctx expires
+	// finish in the background within wsCloseFrameTimeout.
+	for _, conn := range conns {
+		go closeWSConnection(conn)
+	}
+
+	// If ctx expires first, this goroutine exits once the handlers return.
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// closeWSConnection sends a close frame so the agent sees a normal close
+// instead of 1006, then closes the connection.
+func closeWSConnection(conn *websocket.Conn) {
+	_ = conn.WriteControl(websocket.CloseMessage,
+		websocket.FormatCloseMessage(websocket.CloseGoingAway, "server stopping"),
+		time.Now().Add(wsCloseFrameTimeout))
+	_ = conn.Close()
+}
+
+// stoppedRetryAfterHeader returns the Retry-After value for d, or "" if the
+// header should be omitted. See Settings.StoppedRetryAfter.
+func stoppedRetryAfterHeader(d *time.Duration) string {
+	retryAfter := defaultStoppedRetryAfter
+	if d != nil {
+		retryAfter = *d
+	}
+	if retryAfter <= 0 {
+		return ""
+	}
+	return strconv.FormatInt(int64(math.Ceil(retryAfter.Seconds())), 10)
+}
+
+func (s *server) wsStopped() bool {
+	s.wsConnsMu.Lock()
+	defer s.wsConnsMu.Unlock()
+	return s.wsConnsStopped
+}
+
+// trackWSConnection registers conn so that Stop can close it. It returns nil
+// if the server is stopped, in which case the caller must close conn.
+// Otherwise the caller passes the returned WaitGroup to untrackWSConnection.
+func (s *server) trackWSConnection(conn *websocket.Conn) *sync.WaitGroup {
+	s.wsConnsMu.Lock()
+	defer s.wsConnsMu.Unlock()
+	if s.wsConnsStopped {
+		return nil
+	}
+	s.wsConns[conn] = struct{}{}
+	s.wsConnsWg.Add(1)
+	return s.wsConnsWg
+}
+
+func (s *server) untrackWSConnection(conn *websocket.Conn, wg *sync.WaitGroup) {
+	s.wsConnsMu.Lock()
+	delete(s.wsConns, conn)
+	s.wsConnsMu.Unlock()
+	wg.Done()
 }
 
 func (s *server) Addr() net.Addr {
@@ -233,16 +343,37 @@ func (s *server) httpHandler(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// No, it is a WebSocket. Upgrade it.
+	// No, it is a WebSocket. In Attach mode the embedding http.Server can
+	// still route requests here after Stop. Refuse them before the upgrade so
+	// the agent backs off instead of reconnecting right away.
+	if s.wsStopped() {
+		if v := stoppedRetryAfterHeader(s.settings.StoppedRetryAfter); v != "" {
+			w.Header().Set("Retry-After", v)
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+
+	// Upgrade it.
 	conn, err := s.wsUpgrader.Upgrade(w, req, nil)
 	if err != nil {
 		s.logger.Errorf(req.Context(), "Cannot upgrade HTTP connection to WebSocket: %v", err)
 		return
 	}
 
+	// Stop can still run between the check above and here.
+	wg := s.trackWSConnection(conn)
+	if wg == nil {
+		closeWSConnection(conn)
+		return
+	}
+
 	// Return from this func to reduce memory usage.
 	// Handle the connection on a separate goroutine.
-	go s.handleWSConnection(req.Context(), conn, &connectionCallbacks)
+	go func() {
+		defer s.untrackWSConnection(conn, wg)
+		s.handleWSConnection(req.Context(), conn, &connectionCallbacks)
+	}()
 }
 
 func (s *server) handleWSConnection(reqCtx context.Context, wsConn *websocket.Conn, connectionCallbacks *serverTypes.ConnectionCallbacks) {
