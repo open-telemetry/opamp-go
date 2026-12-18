@@ -657,16 +657,20 @@ func TestPackageSyncerResumesInterruptedOperations(t *testing.T) {
 			// Content is missing after an interrupted uninstall or reinstall, but metadata remains.
 			require.NoError(t, store.SetLastReportedStatuses(&protobufs.PackageStatuses{
 				Packages: map[string]*protobufs.PackageStatus{
-					name: {Name: name, Status: tc.status,
-						AgentHasVersion: local.Version, AgentHasHash: local.Hash},
+					name: {
+						Name: name, Status: tc.status,
+						AgentHasVersion: local.Version, AgentHasHash: local.Hash,
+					},
 				},
 			}))
 			offer := &protobufs.PackagesAvailable{AllPackagesHash: []byte("withdrawn offer")}
 			if tc.reoffer {
 				offer.AllPackagesHash = oldHash
 				offer.Packages = map[string]*protobufs.PackageAvailable{
-					name: {Version: local.Version, Hash: local.Hash,
-						File: &protobufs.DownloadableFile{DownloadUrl: url, ContentHash: contentHash[:]}},
+					name: {
+						Version: local.Version, Hash: local.Hash,
+						File: &protobufs.DownloadableFile{DownloadUrl: url, ContentHash: contentHash[:]},
+					},
 				}
 			}
 			s, err := NewPackagesSyncer(&internal.NopLogger{}, offer, nil, &ClientSyncedState{}, store, &sync.Mutex{}, time.Second,
