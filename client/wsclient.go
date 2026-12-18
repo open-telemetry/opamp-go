@@ -535,6 +535,8 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 		res.attested = r.WasAttested()
 	}
 	res.retryAfter = r.RetryAfter()
+	res.unavailable = r.WasUnavailable()
+	res.responded = r.WasUnavailableAfterResponse()
 	return
 }
 
@@ -545,15 +547,18 @@ type cycleResult struct {
 	attested          bool
 	nextDelay         time.Duration // next interval of the retry sequence
 	retryAfter        time.Duration // server-requested delay (RetryInfo), if any
+	unavailable       bool          // UNAVAILABLE response without RetryInfo
+	responded         bool          // a response preceded the UNAVAILABLE one
 }
 
 func (c *wsClient) runUntilStopped(ctx context.Context) {
 	// Iterates until we detect that the client is stopping.
 	sendFirstMessage := true
 
-	// One backoff policy spans a retry sequence: dial failures and, with
-	// payload trust enabled, post-dial failures advance the same curve. A
-	// productive or attested cycle ends the sequence.
+	// One backoff policy spans a retry sequence: dial failures, UNAVAILABLE
+	// responses without RetryInfo and, with payload trust enabled, post-dial
+	// failures advance the same curve. A productive or attested cycle ends
+	// the sequence, unless the server answered UNAVAILABLE first.
 	var bpolicy types.BackoffPolicy
 	var delay time.Duration
 
@@ -566,10 +571,11 @@ func (c *wsClient) runUntilStopped(ctx context.Context) {
 		}
 
 		res := c.runOneCycle(ctx, sendFirstMessage, bpolicy, delay)
-		failed := res.attestationFailed || res.connectionFailed
-		if res.attested || !failed {
-			// A server that attested ends any earlier failure streak. So
-			// does an exhausted policy, after its last interval.
+		failed := res.attestationFailed || res.connectionFailed || res.unavailable
+		productive := res.responded || (res.attested && !res.unavailable)
+		if productive || !failed {
+			// A server that responded or attested ends any earlier failure
+			// streak. So does an exhausted policy, after its last interval.
 			bpolicy, delay = nil, 0
 		}
 		if failed {
@@ -580,6 +586,9 @@ func (c *wsClient) runUntilStopped(ctx context.Context) {
 				delay = res.nextDelay
 			}
 			reason := "Connection closed abnormally"
+			if res.unavailable {
+				reason = "Server is unavailable"
+			}
 			if res.attestationFailed {
 				reason = "Payload trust verification failed"
 			}

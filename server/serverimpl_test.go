@@ -124,6 +124,157 @@ func TestServerStartStopWithMiddleware(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestServerStopClosesWebSocketConnections(t *testing.T) {
+	var connected, closed atomic.Bool
+	callbacks := types.Callbacks{
+		OnConnecting: func(request *http.Request) types.ConnectionResponse {
+			return types.ConnectionResponse{Accept: true, ConnectionCallbacks: types.ConnectionCallbacks{
+				OnConnected:       func(ctx context.Context, conn types.Connection) { connected.Store(true) },
+				OnConnectionClose: func(conn types.Connection) { closed.Store(true) },
+			}}
+		},
+	}
+	settings := &StartSettings{Settings: Settings{Callbacks: callbacks}}
+	srv := startServer(t, settings)
+
+	conn, _, err := dialClient(settings)
+	require.NoError(t, err)
+	defer conn.Close()
+	eventually(t, func() bool { return connected.Load() })
+
+	require.NoError(t, srv.Stop(context.Background()))
+
+	// Stop must not return before the connection is closed.
+	assert.True(t, closed.Load())
+}
+
+func TestServerStopClosesWebSocketConnectionsWhenContextDone(t *testing.T) {
+	var connected, closed atomic.Bool
+	callbacks := types.Callbacks{
+		OnConnecting: func(request *http.Request) types.ConnectionResponse {
+			return types.ConnectionResponse{Accept: true, ConnectionCallbacks: types.ConnectionCallbacks{
+				OnConnected:       func(ctx context.Context, conn types.Connection) { connected.Store(true) },
+				OnConnectionClose: func(conn types.Connection) { closed.Store(true) },
+			}}
+		},
+	}
+	settings := &StartSettings{Settings: Settings{Callbacks: callbacks}}
+	srv := startServer(t, settings)
+
+	conn, _, err := dialClient(settings)
+	require.NoError(t, err)
+	defer conn.Close()
+	eventually(t, func() bool { return connected.Load() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	assert.ErrorIs(t, srv.Stop(ctx), context.Canceled)
+
+	// The connection is closed even though Stop returned an error.
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, _, err = conn.ReadMessage()
+	assert.True(t, websocket.IsCloseError(err, websocket.CloseGoingAway), "got %v", err)
+	eventually(t, func() bool { return closed.Load() })
+}
+
+func TestServerStopWithCanceledContextDoesNotWaitForBlockedWrites(t *testing.T) {
+	const numConns = 3
+	var connected, sends atomic.Int64
+	var senders sync.WaitGroup
+	payload := &protobufs.ServerToAgent{ErrorResponse: &protobufs.ServerErrorResponse{
+		ErrorMessage: strings.Repeat("x", 1<<20),
+	}}
+	callbacks := types.Callbacks{
+		OnConnecting: func(request *http.Request) types.ConnectionResponse {
+			return types.ConnectionResponse{Accept: true, ConnectionCallbacks: types.ConnectionCallbacks{
+				OnConnected: func(ctx context.Context, conn types.Connection) {
+					connected.Add(1)
+					// The client never reads, so Send blocks once the socket
+					// buffers are full and holds the write lock the close
+					// frame needs.
+					senders.Add(1)
+					go func() {
+						defer senders.Done()
+						for conn.Send(context.Background(), payload) == nil {
+							sends.Add(1)
+						}
+					}()
+				},
+			}}
+		},
+	}
+	settings := &StartSettings{Settings: Settings{Callbacks: callbacks}}
+	srv := startServer(t, settings)
+
+	for range numConns {
+		conn, _, err := dialClient(settings)
+		require.NoError(t, err)
+		defer conn.Close()
+	}
+	eventually(t, func() bool { return connected.Load() == numConns })
+	// Wait until every sender is blocked.
+	eventually(t, func() bool {
+		n := sends.Load()
+		time.Sleep(300 * time.Millisecond)
+		return sends.Load() == n
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	assert.ErrorIs(t, srv.Stop(ctx), context.Canceled)
+	assert.Less(t, time.Since(start), wsCloseFrameTimeout)
+
+	senders.Wait()
+}
+
+func TestServerStopAfterRestartWaitsForPreviousConnectionClose(t *testing.T) {
+	var connected, closing, closed atomic.Bool
+	release := make(chan struct{})
+	callbacks := types.Callbacks{
+		OnConnecting: func(request *http.Request) types.ConnectionResponse {
+			return types.ConnectionResponse{Accept: true, ConnectionCallbacks: types.ConnectionCallbacks{
+				OnConnected: func(ctx context.Context, conn types.Connection) { connected.Store(true) },
+				OnConnectionClose: func(conn types.Connection) {
+					closing.Store(true)
+					<-release
+					closed.Store(true)
+				},
+			}}
+		},
+	}
+	settings := &StartSettings{Settings: Settings{Callbacks: callbacks}}
+	srv := startServer(t, settings)
+
+	conn, _, err := dialClient(settings)
+	require.NoError(t, err)
+	defer conn.Close()
+	eventually(t, func() bool { return connected.Load() })
+
+	// The first Stop times out while OnConnectionClose is blocked.
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	assert.ErrorIs(t, srv.Stop(ctx), context.DeadlineExceeded)
+	eventually(t, func() bool { return closing.Load() })
+
+	settings.ListenEndpoint = testhelpers.GetAvailableLocalAddress()
+	require.NoError(t, srv.Start(*settings))
+
+	stopped := make(chan bool)
+	go func() {
+		assert.NoError(t, srv.Stop(context.Background()))
+		stopped <- closed.Load()
+	}()
+	select {
+	case <-stopped:
+		close(release)
+		t.Fatal("Stop returned while OnConnectionClose of a connection from before the restart was still running")
+	case <-time.After(time.Second):
+	}
+	close(release)
+	assert.True(t, <-stopped)
+}
+
 func TestServerAddrWithNonZeroPort(t *testing.T) {
 	srv := New(&sharedinternal.NopLogger{})
 	require.NotNil(t, srv)
@@ -661,7 +812,8 @@ func TestServerReceiveSendMessageWithCompression(t *testing.T) {
 			// We use a transparent TCP proxy to be able to count the actual bytes transferred so that
 			// we can test the number of actual bytes vs number of expected bytes with and without compression.
 			proxy := testhelpers.NewProxy(settings.ListenEndpoint)
-			assert.NoError(t, proxy.Start())
+			require.NoError(t, proxy.Start())
+			defer proxy.Stop()
 
 			serverSettings := *settings
 			serverSettings.ListenEndpoint = proxy.IncomingEndpoint()
@@ -918,6 +1070,76 @@ func TestServerAttachAcceptConnection(t *testing.T) {
 
 	conn.Close()
 	eventually(t, func() bool { return atomic.LoadInt32(&connectionCloseCalled) == 1 })
+}
+
+func TestServerAttachRejectsWebSocketAfterStop(t *testing.T) {
+	customRetryAfter := 5 * time.Second
+	zero := time.Duration(0)
+	tests := []struct {
+		name              string
+		stoppedRetryAfter *time.Duration
+		wantRetryAfter    []string
+	}{
+		{name: "default", wantRetryAfter: []string{"30"}},
+		{name: "custom", stoppedRetryAfter: &customRetryAfter, wantRetryAfter: []string{"5"}},
+		{name: "zero omits header", stoppedRetryAfter: &zero},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var connected atomic.Bool
+			callbacks := types.Callbacks{
+				OnConnecting: func(request *http.Request) types.ConnectionResponse {
+					return types.ConnectionResponse{Accept: true, ConnectionCallbacks: types.ConnectionCallbacks{
+						OnConnected: func(ctx context.Context, conn types.Connection) { connected.Store(true) },
+					}}
+				},
+			}
+			srv := New(&sharedinternal.NopLogger{})
+			handlerFunc, _, err := srv.Attach(Settings{Callbacks: callbacks, StoppedRetryAfter: tt.stoppedRetryAfter})
+			require.NoError(t, err)
+			hs := httptest.NewServer(http.HandlerFunc(handlerFunc))
+			defer hs.Close()
+			srvUrl := "ws://" + hs.Listener.Addr().String()
+
+			conn, _, err := websocket.DefaultDialer.Dial(srvUrl, nil)
+			require.NoError(t, err)
+			defer conn.Close()
+			eventually(t, func() bool { return connected.Load() })
+
+			require.NoError(t, srv.Stop(context.Background()))
+
+			// The open connection gets a close frame.
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+			_, _, err = conn.ReadMessage()
+			assert.True(t, websocket.IsCloseError(err, websocket.CloseGoingAway), "got %v", err)
+
+			// The embedding server still routes requests here; they are refused
+			// before the upgrade.
+			_, resp, err := websocket.DefaultDialer.Dial(srvUrl, nil)
+			require.ErrorIs(t, err, websocket.ErrBadHandshake)
+			defer resp.Body.Close()
+			assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+			assert.Equal(t, tt.wantRetryAfter, resp.Header.Values("Retry-After"))
+		})
+	}
+}
+
+func TestStoppedRetryAfterHeader(t *testing.T) {
+	d := func(v time.Duration) *time.Duration { return &v }
+	tests := []struct {
+		in   *time.Duration
+		want string
+	}{
+		{in: nil, want: "30"},
+		{in: d(time.Nanosecond), want: "1"},
+		{in: d(1500 * time.Millisecond), want: "2"},
+		{in: d(2 * time.Second), want: "2"},
+		{in: d(0), want: ""},
+		{in: d(-time.Second), want: ""},
+	}
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, stoppedRetryAfterHeader(tt.in), "in=%v", tt.in)
+	}
 }
 
 func TestServerAttachSendMessagePlainHTTP(t *testing.T) {
@@ -1317,23 +1539,25 @@ func TestServerCallsHTTPMiddlewareOverHTTP(t *testing.T) {
 	sendMsg1 := protobufs.AgentToServer{InstanceUid: []byte("0123456789123456")}
 	serializedProtoBytes1, err := proto.Marshal(&sendMsg1)
 	require.NoError(t, err)
-	_, err = http.Post(
+	resp, err := http.Post(
 		"http://"+settings.ListenEndpoint+settings.ListenPath,
 		contentTypeProtobuf,
 		bytes.NewReader(serializedProtoBytes1),
 	)
 	require.NoError(t, err)
+	resp.Body.Close()
 
 	// Send another AgentToServer message to the Server
 	sendMsg2 := protobufs.AgentToServer{InstanceUid: []byte("0123456789000000")}
 	serializedProtoBytes2, err := proto.Marshal(&sendMsg2)
 	require.NoError(t, err)
-	_, err = http.Post(
+	resp, err = http.Post(
 		"http://"+settings.ListenEndpoint+settings.ListenPath,
 		contentTypeProtobuf,
 		bytes.NewReader(serializedProtoBytes2),
 	)
 	require.NoError(t, err)
+	resp.Body.Close()
 
 	// Verify middleware was triggered for each HTTP call
 	eventually(t, func() bool { return atomic.LoadInt32(&middlewareCalled) == int32(2) })
@@ -1728,4 +1952,244 @@ func TestParseEncoding(t *testing.T) {
 			assert.Equal(t, tc.wantQ, q)
 		})
 	}
+}
+
+func TestServerWebSocketSendsPings(t *testing.T) {
+	callback := types.Callbacks{
+		OnConnecting: func(request *http.Request) types.ConnectionResponse {
+			return types.ConnectionResponse{Accept: true}
+		},
+	}
+	settings := &StartSettings{Settings: Settings{
+		Callbacks:             callback,
+		WebSocketPingInterval: 20 * time.Millisecond,
+		WebSocketPongTimeout:  5 * time.Second,
+	}}
+	srv := startServer(t, settings)
+	defer srv.Stop(context.Background())
+
+	conn, _, err := dialClient(settings)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	pings := int32(0)
+	conn.SetPingHandler(func(string) error {
+		atomic.AddInt32(&pings, 1)
+		return conn.WriteControl(websocket.PongMessage, nil, time.Now().Add(time.Second))
+	})
+	// Reading is required for the client to process control frames.
+	go func() {
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+
+	eventually(t, func() bool { return atomic.LoadInt32(&pings) >= 2 })
+}
+
+func TestServerWebSocketClosesUnresponsiveConnection(t *testing.T) {
+	closed := int32(0)
+	callback := types.Callbacks{
+		OnConnecting: func(request *http.Request) types.ConnectionResponse {
+			return types.ConnectionResponse{Accept: true, ConnectionCallbacks: types.ConnectionCallbacks{
+				OnConnectionClose: func(conn types.Connection) {
+					atomic.StoreInt32(&closed, 1)
+				},
+			}}
+		},
+	}
+	settings := &StartSettings{Settings: Settings{
+		Callbacks:             callback,
+		WebSocketPingInterval: 20 * time.Millisecond,
+		WebSocketPongTimeout:  100 * time.Millisecond,
+	}}
+	srv := startServer(t, settings)
+	defer srv.Stop(context.Background())
+
+	// The client never reads, so it never answers the pings.
+	conn, _, err := dialClient(settings)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	eventually(t, func() bool { return atomic.LoadInt32(&closed) == 1 })
+}
+
+// TestServerWebSocketSlowOnMessageKeepsConnection checks that time spent in
+// OnMessage doesn't count against the agent's read deadline: the agent answers
+// every ping, so the connection must survive an OnMessage that takes longer than
+// the pong timeout.
+func TestServerWebSocketSlowOnMessageKeepsConnection(t *testing.T) {
+	closed := int32(0)
+	callback := types.Callbacks{
+		OnConnecting: func(request *http.Request) types.ConnectionResponse {
+			return types.ConnectionResponse{Accept: true, ConnectionCallbacks: types.ConnectionCallbacks{
+				OnMessage: func(ctx context.Context, conn types.Connection, message *protobufs.AgentToServer) *protobufs.ServerToAgent {
+					time.Sleep(300 * time.Millisecond)
+					return &protobufs.ServerToAgent{InstanceUid: message.InstanceUid}
+				},
+				OnConnectionClose: func(conn types.Connection) {
+					atomic.StoreInt32(&closed, 1)
+				},
+			}}
+		},
+	}
+	settings := &StartSettings{Settings: Settings{
+		Callbacks:             callback,
+		WebSocketPingInterval: 20 * time.Millisecond,
+		WebSocketPongTimeout:  100 * time.Millisecond,
+	}}
+	srv := startServer(t, settings)
+	defer srv.Stop(context.Background())
+
+	conn, _, err := dialClient(settings)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	// Keep reading so the client answers pings while the server is busy.
+	responses := make(chan []byte, 2)
+	go func() {
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			responses <- data
+		}
+	}()
+
+	msg, err := proto.Marshal(&protobufs.AgentToServer{InstanceUid: testInstanceUid})
+	require.NoError(t, err)
+	for i := 0; i < 2; i++ {
+		require.NoError(t, conn.WriteMessage(websocket.BinaryMessage, msg))
+		select {
+		case <-responses:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no response to message %d", i+1)
+		}
+	}
+	assert.EqualValues(t, 0, atomic.LoadInt32(&closed))
+}
+
+func TestServerWebSocketNoPingsByDefault(t *testing.T) {
+	callback := types.Callbacks{
+		OnConnecting: func(request *http.Request) types.ConnectionResponse {
+			return types.ConnectionResponse{Accept: true}
+		},
+	}
+	settings := &StartSettings{Settings: Settings{Callbacks: callback}}
+	srv := startServer(t, settings)
+	defer srv.Stop(context.Background())
+
+	conn, _, err := dialClient(settings)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	pings := int32(0)
+	conn.SetPingHandler(func(string) error {
+		atomic.AddInt32(&pings, 1)
+		return nil
+	})
+	_ = conn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	_, _, err = conn.ReadMessage()
+	require.Error(t, err) // read timeout, nothing was sent
+	assert.Equal(t, int32(0), atomic.LoadInt32(&pings))
+}
+
+func TestWSKeepaliveTimeout(t *testing.T) {
+	tests := []struct {
+		name     string
+		interval time.Duration
+		timeout  time.Duration
+		want     time.Duration
+		raised   bool
+	}{
+		{"unset uses two intervals", 10 * time.Second, 0, 20 * time.Second, false},
+		{"negative uses two intervals", 10 * time.Second, -1, 20 * time.Second, false},
+		{"below two intervals is raised", 10 * time.Second, 5 * time.Second, 20 * time.Second, true},
+		{"below the interval is raised", 10 * time.Second, time.Second, 20 * time.Second, true},
+		{"exactly two intervals is kept", 10 * time.Second, 20 * time.Second, 20 * time.Second, false},
+		{"larger value is kept", 10 * time.Second, time.Minute, time.Minute, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, raised := wsKeepaliveTimeout(tt.interval, tt.timeout)
+			assert.Equal(t, tt.want, got)
+			assert.Equal(t, tt.raised, raised)
+		})
+	}
+}
+
+func TestServerWebSocketKeepsIdleConnectionWithShortPongTimeout(t *testing.T) {
+	closed := int32(0)
+	callback := types.Callbacks{
+		OnConnecting: func(request *http.Request) types.ConnectionResponse {
+			return types.ConnectionResponse{Accept: true, ConnectionCallbacks: types.ConnectionCallbacks{
+				OnConnectionClose: func(conn types.Connection) {
+					atomic.StoreInt32(&closed, 1)
+				},
+			}}
+		},
+	}
+	// The timeout is shorter than the interval, it has to be raised or the idle
+	// connection would be dropped before the first ping arrives.
+	settings := &StartSettings{Settings: Settings{
+		Callbacks:             callback,
+		WebSocketPingInterval: 60 * time.Millisecond,
+		WebSocketPongTimeout:  10 * time.Millisecond,
+	}}
+	srv := startServer(t, settings)
+	defer srv.Stop(context.Background())
+
+	conn, _, err := dialClient(settings)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	// Reading makes the client answer the server's pings with pongs.
+	go func() {
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+
+	time.Sleep(400 * time.Millisecond)
+	assert.Equal(t, int32(0), atomic.LoadInt32(&closed))
+}
+
+func TestServerWebSocketAnswersClientPing(t *testing.T) {
+	callback := types.Callbacks{
+		OnConnecting: func(request *http.Request) types.ConnectionResponse {
+			return types.ConnectionResponse{Accept: true}
+		},
+	}
+	settings := &StartSettings{Settings: Settings{
+		Callbacks:             callback,
+		WebSocketPingInterval: time.Second,
+		WebSocketPongTimeout:  5 * time.Second,
+	}}
+	srv := startServer(t, settings)
+	defer srv.Stop(context.Background())
+
+	conn, _, err := dialClient(settings)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	pongs := int32(0)
+	conn.SetPongHandler(func(string) error {
+		atomic.AddInt32(&pongs, 1)
+		return nil
+	})
+	go func() {
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+
+	require.NoError(t, conn.WriteControl(websocket.PingMessage, []byte("hi"), time.Now().Add(time.Second)))
+	eventually(t, func() bool { return atomic.LoadInt32(&pongs) >= 1 })
 }
