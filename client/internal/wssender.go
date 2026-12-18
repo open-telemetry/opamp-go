@@ -33,6 +33,10 @@ type WSSender struct {
 	heartbeatIntervalUpdated chan struct{}
 	heartbeatIntervalMs      atomic.Int64
 	heartbeatTimer           *time.Timer
+
+	// rawMessages passes the messages of SendRaw to the goroutine that writes the
+	// client's own messages, so that one goroutine does all the writing.
+	rawMessages chan *protobufs.AgentToServer
 }
 
 // NewSender creates a new Sender that uses WebSocket to send
@@ -43,6 +47,7 @@ func NewSender(logger types.Logger) *WSSender {
 		heartbeatIntervalUpdated: make(chan struct{}, 1),
 		heartbeatTimer:           time.NewTimer(0),
 		SenderCommon:             NewSenderCommon(),
+		rawMessages:              make(chan *protobufs.AgentToServer),
 	}
 	s.heartbeatIntervalMs.Store(defaultHeartbeatIntervalMs)
 	s.maxMessageSize = internal.DefaultMaxMessageSize
@@ -116,10 +121,11 @@ func (s *WSSender) shouldSendHeartbeat() <-chan time.Time {
 }
 
 func (s *WSSender) run(ctx context.Context) {
+	heartbeat := s.shouldSendHeartbeat()
 out:
 	for {
 		select {
-		case <-s.shouldSendHeartbeat():
+		case <-heartbeat:
 			s.NextMessage().Update(func(msg *protobufs.AgentToServer) {})
 			s.ScheduleSend()
 		case <-s.heartbeatIntervalUpdated:
@@ -131,6 +137,16 @@ out:
 					break out
 				}
 			}
+		case msg := <-s.rawMessages:
+			if err := s.sendMessage(ctx, msg); err != nil {
+				if isConnectionResetError(err) {
+					s.err = err
+					break out
+				}
+			}
+			// A message of another agent is not the client's heartbeat, so the
+			// heartbeat timer keeps running.
+			continue
 
 		case <-ctx.Done():
 			select {
@@ -147,10 +163,26 @@ out:
 			}
 			break out
 		}
+		heartbeat = s.shouldSendHeartbeat()
 	}
 
 	s.heartbeatTimer.Stop()
 	close(s.stopped)
+}
+
+// SendRaw passes msg to the goroutine that writes the client's own messages. It returns
+// when that goroutine has taken msg, or with ctx.Err() if ctx ends first. While the client
+// is not connected, that goroutine is not running and SendRaw waits.
+func (s *WSSender) SendRaw(ctx context.Context, msg *protobufs.AgentToServer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case s.rawMessages <- msg:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (s *WSSender) sendCloseMessage() error {

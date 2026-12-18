@@ -48,6 +48,9 @@ type wsClient struct {
 	// The sender is responsible for sending portion of the OpAMP protocol.
 	sender *internal.WSSender
 
+	// Whether Callbacks.OnOtherAgentMessage is set, which SendRawMessage needs.
+	hasOtherAgentCallback atomic.Bool
+
 	// Max size of received OpAMP WebSocket messages after decompression.
 	maxMessageSize int64
 
@@ -140,6 +143,7 @@ func (c *wsClient) Start(ctx context.Context, settings types.StartSettings) erro
 
 	c.backoffPolicy = settings.BackoffPolicy
 
+	c.hasOtherAgentCallback.Store(settings.Callbacks.OnOtherAgentMessage != nil)
 	c.common.StartConnectAndRun(c.runUntilStopped)
 
 	return nil
@@ -205,6 +209,36 @@ func (c *wsClient) SetFlags(flags protobufs.AgentToServerFlags) {
 
 func (c *wsClient) SendCustomMessage(message *protobufs.CustomMessage) (messageSendingChannel chan struct{}, err error) {
 	return c.common.SendCustomMessage(message)
+}
+
+// SendRawMessage sends msg, a message of another agent, as it is on the client's
+// connection. It is for a proxy that serves other agents over this connection; the Server's
+// messages for them go to Callbacks.OnOtherAgentMessage. The client does not change msg or
+// its own state.
+//
+// msg must carry the agent's instance uid, and the client must be started with
+// Callbacks.OnOtherAgentMessage. Otherwise SendRawMessage returns an error, because the
+// Server's reply would be processed as the client's own.
+//
+// msg is written by the goroutine that writes the client's own messages. On each
+// connection, that goroutine starts after the client's first message. SendRawMessage
+// returns when msg is taken for writing, or with ctx.Err() if ctx ends first. While the
+// client is not connected, including after Stop, it waits. Like the client's own messages,
+// msg can be lost if the connection drops; the Server then sees a gap in the agent's
+// sequence numbers and asks the agent for its full state.
+//
+// msg is encoded after SendRawMessage returns, so the caller must not modify it afterwards.
+// Do not call SendRawMessage from inside a callback: the client cannot connect, reconnect
+// or stop until the callback returns, so the call can wait for ever. Send from another
+// goroutine.
+func (c *wsClient) SendRawMessage(ctx context.Context, msg *protobufs.AgentToServer) error {
+	if len(msg.GetInstanceUid()) == 0 {
+		return errors.New("SendRawMessage: msg has no instance uid")
+	}
+	if !c.hasOtherAgentCallback.Load() {
+		return errors.New("SendRawMessage: the client is not started with Callbacks.OnOtherAgentMessage")
+	}
+	return c.sender.SendRaw(ctx, msg)
 }
 
 // SetAvailableComponents implements OpAMPClient.SetAvailableComponents
