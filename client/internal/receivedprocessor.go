@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
+	"slices"
 	"sync"
 	"time"
 
 	"google.golang.org/protobuf/proto"
 
 	"github.com/open-telemetry/opamp-go/client/types"
+	"github.com/open-telemetry/opamp-go/internal"
 	"github.com/open-telemetry/opamp-go/protobufs"
 )
 
@@ -35,6 +38,10 @@ type receivedProcessor struct {
 	// Download reporter interval value
 	// a negative number indicates that the default should be used instead.
 	downloadReporterInt time.Duration
+
+	// previousInstanceUids are the instance uids that the client used on this connection
+	// before the Server assigned it a new one. See isOtherAgent.
+	previousInstanceUids [][]byte
 }
 
 func newReceivedProcessor(
@@ -57,10 +64,30 @@ func newReceivedProcessor(
 	}
 }
 
+// isOtherAgent reports whether msg is for another agent that a proxy serves over this
+// connection. A message is the client's own when its instance uid is not set, is the
+// client's instance uid, or is one that the client used earlier on this connection:
+// replies to messages sent before the Server assigned the client a new uid can still be
+// under way. This is decided from the client's own uids, so that a message for an agent
+// that the proxy does not know never reaches the client's own callbacks.
+func (r *receivedProcessor) isOtherAgent(msg *protobufs.ServerToAgent) bool {
+	uid := msg.InstanceUid
+	if r.callbacks.OnOtherAgentMessage == nil || len(uid) == 0 ||
+		bytes.Equal(uid, r.sender.NextMessage().InstanceUid()) {
+		return false
+	}
+	return !slices.ContainsFunc(r.previousInstanceUids, func(p []byte) bool { return bytes.Equal(p, uid) })
+}
+
 // ProcessReceivedMessage is the entry point into the processing routine. It examines
 // the received message and performs any processing necessary based on what fields are set.
 // This function will call any relevant callbacks.
-func (r *receivedProcessor) ProcessReceivedMessage(ctx context.Context, msg *protobufs.ServerToAgent) {
+// It reports whether the server is unavailable and any retry delay it supplied.
+func (r *receivedProcessor) ProcessReceivedMessage(ctx context.Context, msg *protobufs.ServerToAgent) (retryAfter internal.OptionalDuration, unavailable bool) {
+	if r.isOtherAgent(msg) {
+		r.callbacks.OnOtherAgentMessage(ctx, msg)
+		return internal.OptionalDuration{}, false
+	}
 	// Note that anytime we add a new command capabilities we need to add a check here.
 	// This is because we want to ignore commands that the agent does not have the capability
 	// to process.
@@ -68,18 +95,14 @@ func (r *receivedProcessor) ProcessReceivedMessage(ctx context.Context, msg *pro
 		if r.hasCapability(protobufs.AgentCapabilities_AgentCapabilities_AcceptsRestartCommand) {
 			r.rcvCommand(ctx, msg.Command)
 			// If a command message exists, other messages will be ignored
-			return
+			return internal.OptionalDuration{}, false
 		} else {
 			r.logger.Debugf(ctx, "Ignoring Command, agent does not have AcceptsCommands capability")
 		}
 	}
 
-	scheduled, err := r.rcvFlags(ctx, protobufs.ServerToAgentFlags(msg.Flags))
-	if err != nil {
-		r.logger.Errorf(ctx, "cannot processed received flags:%v", err)
-	}
-
-	msgData := &types.MessageData{}
+	msgData := &types.MessageData{Flags: protobufs.ServerToAgentFlags(msg.Flags)}
+	scheduled := false
 
 	if msg.RemoteConfig != nil {
 		if r.hasCapability(protobufs.AgentCapabilities_AgentCapabilities_AcceptsRemoteConfig) {
@@ -203,14 +226,17 @@ func (r *receivedProcessor) ProcessReceivedMessage(ctx context.Context, msg *pro
 		r.rcvConnectionSettings(ctx, msg.ConnectionSettings)
 	}
 
+	flagsScheduled, err := r.rcvFlags(ctx, msgData.Flags)
+	if err != nil {
+		r.logger.Errorf(ctx, "cannot process received flags: %v", err)
+	}
+	scheduled = scheduled || flagsScheduled
+
 	if scheduled {
 		r.sender.ScheduleSend()
 	}
 
-	errResponse := msg.GetErrorResponse()
-	if errResponse != nil {
-		r.processErrorResponse(ctx, errResponse)
-	}
+	return r.processErrorResponse(ctx, msg.GetErrorResponse())
 }
 
 func (r *receivedProcessor) hasCapability(capability protobufs.AgentCapabilities) bool {
@@ -343,10 +369,20 @@ func (r *receivedProcessor) rcvConnectionSettings(ctx context.Context, settings 
 	}
 }
 
-func (r *receivedProcessor) processErrorResponse(ctx context.Context, body *protobufs.ServerErrorResponse) {
-	if body != nil {
-		r.callbacks.OnError(ctx, body)
+func (r *receivedProcessor) processErrorResponse(ctx context.Context, body *protobufs.ServerErrorResponse) (retryAfter internal.OptionalDuration, unavailable bool) {
+	if body == nil {
+		return internal.OptionalDuration{}, false
 	}
+
+	unavailable = body.GetType() == protobufs.ServerErrorResponseType_ServerErrorResponseType_Unavailable
+	if info := body.GetRetryInfo(); unavailable && info != nil {
+		retryAfter = internal.OptionalDuration{
+			Defined:  true,
+			Duration: time.Duration(min(info.GetRetryAfterNanoseconds(), math.MaxInt64)),
+		}
+	}
+	r.callbacks.OnError(ctx, body)
+	return retryAfter, unavailable
 }
 
 func (r *receivedProcessor) rcvAgentIdentification(ctx context.Context, agentId *protobufs.AgentIdentification) error {
@@ -356,10 +392,14 @@ func (r *receivedProcessor) rcvAgentIdentification(ctx context.Context, agentId 
 		return err
 	}
 
+	previous := r.sender.NextMessage().InstanceUid()
 	err := r.sender.SetInstanceUid(types.InstanceUid(agentId.NewInstanceUid))
 	if err != nil {
 		r.logger.Errorf(ctx, "Error while setting instance uid: %v", err)
 		return err
+	}
+	if r.callbacks.OnOtherAgentMessage != nil {
+		r.previousInstanceUids = append(r.previousInstanceUids, previous)
 	}
 
 	// If we set up a new instance ID, reset the RequestInstanceUid flag.

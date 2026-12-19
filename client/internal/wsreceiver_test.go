@@ -93,7 +93,7 @@ func TestServerToAgentCommand(t *testing.T) {
 			sender := WSSender{}
 			capabilities := protobufs.AgentCapabilities_AgentCapabilities_AcceptsRestartCommand
 			clientSyncedState.SetCapabilities(&capabilities)
-			receiver := NewWSReceiver(TestLogger{t}, callbacks, nil, &sender, &clientSyncedState, nil, new(sync.Mutex), time.Second)
+			receiver := NewWSReceiver(TestLogger{t}, callbacks, nil, &sender, &clientSyncedState, nil, new(sync.Mutex), time.Second, nil, "", nil)
 			receiver.processor.ProcessReceivedMessage(context.Background(), &protobufs.ServerToAgent{
 				Command: test.command,
 			})
@@ -148,7 +148,7 @@ func TestServerToAgentCommandExclusive(t *testing.T) {
 		}
 		clientSyncedState := ClientSyncedState{}
 		clientSyncedState.SetCapabilities(&test.capabilities)
-		receiver := NewWSReceiver(TestLogger{t}, callbacks, nil, nil, &clientSyncedState, nil, new(sync.Mutex), time.Second)
+		receiver := NewWSReceiver(TestLogger{t}, callbacks, nil, nil, &clientSyncedState, nil, new(sync.Mutex), time.Second, nil, "", nil)
 		receiver.processor.ProcessReceivedMessage(context.Background(), &protobufs.ServerToAgent{
 			Command: &protobufs.ServerToAgentCommand{
 				Type: protobufs.CommandType_CommandType_Restart,
@@ -157,6 +157,66 @@ func TestServerToAgentCommandExclusive(t *testing.T) {
 		})
 		assert.Equal(t, test.calledCommand, calledCommand, test.calledCommandMsg)
 		assert.Equal(t, test.calledOnMessageConfig, calledOnMessageConfig, test.calledOnMessageConfigMsg)
+	}
+}
+
+func TestServerToAgentErrorResponse(t *testing.T) {
+	tests := []struct {
+		name        string
+		response    *protobufs.ServerErrorResponse
+		retryAfter  internal.OptionalDuration
+		unavailable bool
+	}{
+		{
+			name: "no error response",
+		},
+		{
+			name: "unavailable with retry info",
+			response: &protobufs.ServerErrorResponse{
+				Type: protobufs.ServerErrorResponseType_ServerErrorResponseType_Unavailable,
+				Details: &protobufs.ServerErrorResponse_RetryInfo{
+					RetryInfo: &protobufs.RetryInfo{RetryAfterNanoseconds: uint64(time.Second)},
+				},
+			},
+			retryAfter:  internal.OptionalDuration{Defined: true, Duration: time.Second},
+			unavailable: true,
+		},
+		{
+			name: "unavailable without retry info",
+			response: &protobufs.ServerErrorResponse{
+				Type: protobufs.ServerErrorResponseType_ServerErrorResponseType_Unavailable,
+			},
+			unavailable: true,
+		},
+		{
+			name: "bad request with retry info",
+			response: &protobufs.ServerErrorResponse{
+				Type: protobufs.ServerErrorResponseType_ServerErrorResponseType_BadRequest,
+				Details: &protobufs.ServerErrorResponse_RetryInfo{
+					RetryInfo: &protobufs.RetryInfo{RetryAfterNanoseconds: uint64(time.Second)},
+				},
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var received *protobufs.ServerErrorResponse
+			callbacks := types.Callbacks{
+				OnError: func(ctx context.Context, err *protobufs.ServerErrorResponse) {
+					received = err
+				},
+			}
+			callbacks.SetDefaults()
+			clientSyncedState := ClientSyncedState{}
+			receiver := NewWSReceiver(TestLogger{t}, callbacks, nil, nil, &clientSyncedState, nil, new(sync.Mutex), time.Second, nil, "", nil)
+			retryAfter, unavailable := receiver.processor.ProcessReceivedMessage(context.Background(), &protobufs.ServerToAgent{
+				ErrorResponse: test.response,
+			})
+			assert.Equal(t, test.retryAfter, retryAfter)
+			assert.Equal(t, test.unavailable, unavailable)
+			assert.Equal(t, test.response, received)
+		})
 	}
 }
 
@@ -211,7 +271,7 @@ func TestReceiverLoopStop(t *testing.T) {
 	sender := WSSender{}
 	capabilities := protobufs.AgentCapabilities_AgentCapabilities_AcceptsRestartCommand
 	clientSyncedState.SetCapabilities(&capabilities)
-	receiver := NewWSReceiver(TestLogger{t}, callbacks, conn, &sender, &clientSyncedState, nil, new(sync.Mutex), time.Second)
+	receiver := NewWSReceiver(TestLogger{t}, callbacks, conn, &sender, &clientSyncedState, nil, new(sync.Mutex), time.Second, nil, "", nil)
 	ctx, cancel := context.WithCancel(context.Background())
 
 	go func() {
@@ -254,7 +314,7 @@ func TestWSPackageUpdatesInParallel(t *testing.T) {
 	capabilities := protobufs.AgentCapabilities_AgentCapabilities_AcceptsPackages
 	sender := NewSender(&internal.NopLogger{})
 	clientSyncedState.SetCapabilities(&capabilities)
-	receiver := NewWSReceiver(&internal.NopLogger{}, callbacks, nil, sender, clientSyncedState, localPackageState, &mux, time.Second)
+	receiver := NewWSReceiver(&internal.NopLogger{}, callbacks, nil, sender, clientSyncedState, localPackageState, &mux, time.Second, nil, "", nil)
 
 	receiver.processor.ProcessReceivedMessage(ctx,
 		&protobufs.ServerToAgent{
@@ -307,7 +367,7 @@ func TestWSPackageUpdatesInParallel(t *testing.T) {
 	cancel()
 }
 
-func TestRecieveMessage(t *testing.T) {
+func TestReceiveMessage(t *testing.T) {
 	tests := []struct {
 		name     string
 		server   func(t *testing.T) *httptest.Server
@@ -369,14 +429,62 @@ func TestRecieveMessage(t *testing.T) {
 			state := &ClientSyncedState{}
 			capabilities := protobufs.AgentCapabilities_AgentCapabilities_ReportsStatus
 			state.SetCapabilities(&capabilities)
-			rec := NewWSReceiver(&internal.NopLogger{}, callbacks, conn, NewSender(&internal.NopLogger{}), state, nil, new(sync.Mutex), time.Second)
+			rec := NewWSReceiver(&internal.NopLogger{}, callbacks, conn, NewSender(&internal.NopLogger{}), state, nil, new(sync.Mutex), time.Second, nil, "", nil)
 
-			_, err = rec.receiveMessage(&protobufs.ServerToAgent{})
+			_, err = rec.receiveMessage(context.Background(), &protobufs.ServerToAgent{})
 			if tc.hasError {
 				assert.Error(t, err)
 			} else {
 				assert.NoError(t, err)
 			}
+		})
+	}
+}
+
+func TestReceiveMessageReturnsReceivedPayloadSize(t *testing.T) {
+	// Field 1 (instance_uid) appears twice. Decoding keeps the last value, so
+	// re-encoding the decoded message gives fewer bytes than were received.
+	payload := []byte{
+		0x0a, 0x02, 0x01, 0x02,
+		0x0a, 0x02, 0x03, 0x04,
+	}
+	decoded := &protobufs.ServerToAgent{}
+	require.NoError(t, proto.Unmarshal(payload, decoded))
+	require.Less(t, proto.Size(decoded), len(payload))
+
+	tests := []struct {
+		name    string
+		message []byte
+	}{
+		{name: "with header", message: append([]byte{0x00}, payload...)},
+		{name: "without header", message: payload},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upgrader := websocket.Upgrader{}
+				conn, err := upgrader.Upgrade(w, r, nil)
+				require.NoError(t, err)
+				require.NoError(t, conn.WriteMessage(websocket.BinaryMessage, tc.message))
+			}))
+			defer srv.Close()
+
+			u, err := url.Parse(srv.URL)
+			require.NoError(t, err)
+			conn, _, err := websocket.DefaultDialer.DialContext(t.Context(), "ws://"+u.Host, nil)
+			require.NoError(t, err)
+			defer conn.Close()
+
+			callbacks := types.Callbacks{}
+			callbacks.SetDefaults()
+			rec := NewWSReceiver(&internal.NopLogger{}, callbacks, conn, NewSender(&internal.NopLogger{}), &ClientSyncedState{}, nil, new(sync.Mutex), time.Second, nil, "", nil)
+
+			msg := &protobufs.ServerToAgent{}
+			size, err := rec.receiveMessage(context.Background(), msg)
+			require.NoError(t, err)
+			assert.Equal(t, len(payload), size)
+			assert.Equal(t, []byte{0x03, 0x04}, msg.InstanceUid)
 		})
 	}
 }

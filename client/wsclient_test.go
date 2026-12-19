@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v4"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -212,6 +213,80 @@ func TestTryConnectOnceCallsOnConnectFailedOnce(t *testing.T) {
 	_, err = client.tryConnectOnce(context.Background())
 	require.Error(t, err)
 	assert.EqualValues(t, 1, failures.Load())
+}
+
+func TestTryConnectOnceCallsOnConnectFailedOnFailedRedirect(t *testing.T) {
+	redirectee := internal.StartMockServer(t)
+	tests := []struct {
+		name          string
+		redirector    *httptest.Server
+		checkRedirect func(*http.Request, []*http.Request, []*http.Response) error
+	}{
+		{
+			name:       "missing location header",
+			redirector: errServer(),
+		},
+		{
+			name:       "check redirect returns error",
+			redirector: redirectServer("ws://"+redirectee.Endpoint, 302),
+			checkRedirect: func(*http.Request, []*http.Request, []*http.Response) error {
+				return errors.New("redirect rejected")
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			defer test.redirector.Close()
+
+			var failures atomic.Int64
+			client := NewWebSocket(nil)
+			var err error
+			client.url, err = url.Parse(test.redirector.URL)
+			require.NoError(t, err)
+			client.url.Scheme = "ws"
+			client.dialer = *websocket.DefaultDialer
+			client.getHeader = func() http.Header { return nil }
+			client.common.Callbacks = types.Callbacks{
+				OnConnectFailed: func(context.Context, error) {
+					failures.Add(1)
+				},
+				CheckRedirect: test.checkRedirect,
+			}
+			client.common.Callbacks.SetDefaults()
+
+			_, err = client.tryConnectOnce(context.Background())
+			require.Error(t, err)
+			assert.EqualValues(t, 1, failures.Load())
+			assert.Nil(t, client.responseChain)
+		})
+	}
+}
+
+func TestTryConnectOnceDoesNotCallOnConnectFailedOnRedirect(t *testing.T) {
+	redirectee := internal.StartMockServer(t)
+	redirector := redirectServer("ws://"+redirectee.Endpoint, 302)
+	defer redirector.Close()
+
+	var failures atomic.Int64
+	client := NewWebSocket(nil)
+	var err error
+	client.url, err = url.Parse(redirector.URL)
+	require.NoError(t, err)
+	client.url.Scheme = "ws"
+	client.dialer = *websocket.DefaultDialer
+	client.getHeader = func() http.Header { return nil }
+	client.common.Callbacks = types.Callbacks{
+		OnConnectFailed: func(context.Context, error) {
+			failures.Add(1)
+		},
+	}
+	client.common.Callbacks.SetDefaults()
+
+	_, err = client.tryConnectOnce(context.Background())
+	require.Error(t, err)
+	assert.EqualValues(t, 0, failures.Load())
+	assert.Equal(t, "ws://"+redirectee.Endpoint, client.url.String())
 }
 
 func TestDisconnectWSByServer(t *testing.T) {
@@ -1369,4 +1444,165 @@ func TestWSClientBackoffPolicyNegativeInterval(t *testing.T) {
 
 	err := client.Stop(context.Background())
 	assert.NoError(t, err)
+}
+
+func TestWSClientUnavailable(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		delay time.Duration
+		stop  bool
+	}{
+		{name: "reconnect", delay: 200 * time.Millisecond},
+		// A zero RetryInfo is honored instead of the minute-long backoff policy.
+		{name: "zero delay"},
+		{name: "stop", delay: time.Minute, stop: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := internal.StartMockServer(t)
+			t.Cleanup(srv.Close)
+
+			var dials atomic.Int32
+			var closedAt, reconnectedAt atomic.Pointer[time.Time]
+			var disconnectSent atomic.Bool
+			var sent atomic.Bool
+			srv.SetOnConnect(func(*http.Request) {
+				if dials.Add(1) == 2 {
+					now := time.Now()
+					reconnectedAt.Store(&now)
+				}
+			})
+			srv.SetOnWSConnect(func(conn *websocket.Conn) {
+				handleClose := conn.CloseHandler()
+				conn.SetCloseHandler(func(code int, text string) error {
+					now := time.Now()
+					closedAt.CompareAndSwap(nil, &now)
+					return handleClose(code, text)
+				})
+			})
+			srv.SetOnMessage(func(msg *protobufs.AgentToServer) *protobufs.ServerToAgent {
+				if msg.GetAgentDisconnect() != nil {
+					disconnectSent.Store(true)
+				}
+				if sent.Swap(true) {
+					return nil
+				}
+				return &protobufs.ServerToAgent{ErrorResponse: &protobufs.ServerErrorResponse{
+					Type: protobufs.ServerErrorResponseType_ServerErrorResponseType_Unavailable,
+					Details: &protobufs.ServerErrorResponse_RetryInfo{
+						RetryInfo: &protobufs.RetryInfo{RetryAfterNanoseconds: uint64(tt.delay)},
+					},
+				}}
+			})
+
+			client := NewWebSocket(nil)
+			stop := sync.OnceFunc(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				assert.NoError(t, client.Stop(ctx))
+			})
+			t.Cleanup(stop)
+			policy := &mockBackoffPolicy{interval: time.Minute}
+			startClient(t, types.StartSettings{
+				OpAMPServerURL: "ws://" + srv.Endpoint,
+				BackoffPolicy:  func() types.BackoffPolicy { return policy },
+			}, client)
+
+			eventually(t, func() bool { return closedAt.Load() != nil })
+			closed := closedAt.Load()
+			require.NotNil(t, closed)
+			assert.True(t, disconnectSent.Load())
+
+			if tt.stop {
+				eventually(t, func() bool { return policy.calls.Load() > 1 })
+				stop()
+				assert.EqualValues(t, 1, dials.Load())
+				return
+			}
+
+			eventually(t, func() bool { return reconnectedAt.Load() != nil })
+			reconnected := reconnectedAt.Load()
+			require.NotNil(t, reconnected)
+			assert.GreaterOrEqual(t, reconnected.Sub(*closed), tt.delay)
+		})
+	}
+}
+
+func TestWSClientUnavailableWithoutRetryInfo(t *testing.T) {
+	srv := internal.StartMockServer(t)
+	t.Cleanup(srv.Close)
+
+	connectedAt := make(chan time.Time, 10)
+	srv.SetOnConnect(func(*http.Request) { connectedAt <- time.Now() })
+	var messages atomic.Int32
+	srv.SetOnMessage(func(msg *protobufs.AgentToServer) *protobufs.ServerToAgent {
+		if msg.GetAgentDisconnect() != nil {
+			return nil
+		}
+		if messages.Add(1) == 3 {
+			// A normal response resets the backoff. Request another message to respond to.
+			return &protobufs.ServerToAgent{Flags: uint64(protobufs.ServerToAgentFlags_ServerToAgentFlags_ReportFullState)}
+		}
+		return &protobufs.ServerToAgent{ErrorResponse: &protobufs.ServerErrorResponse{
+			Type: protobufs.ServerErrorResponseType_ServerErrorResponseType_Unavailable,
+		}}
+	})
+
+	const initialInterval = 50 * time.Millisecond
+	client := NewWebSocket(nil)
+	startClient(t, types.StartSettings{
+		OpAMPServerURL: "ws://" + srv.Endpoint,
+		BackoffPolicy: func() types.BackoffPolicy {
+			return backoff.NewExponentialBackOff(
+				backoff.WithInitialInterval(initialInterval),
+				backoff.WithRandomizationFactor(0),
+				backoff.WithMultiplier(4),
+			)
+		},
+	}, client)
+	t.Cleanup(func() { assert.NoError(t, client.Stop(context.Background())) })
+
+	require.Eventually(t, func() bool { return len(connectedAt) >= 4 }, 5*time.Second, 10*time.Millisecond)
+	var delays []time.Duration
+	previous := <-connectedAt
+	for range 3 {
+		connected := <-connectedAt
+		delays = append(delays, connected.Sub(previous))
+		previous = connected
+	}
+	assert.GreaterOrEqual(t, delays[0], initialInterval)
+	// Consecutive UNAVAILABLE responses increase the delay.
+	assert.GreaterOrEqual(t, delays[1], 4*initialInterval)
+	// The normal response resets the delay, which would otherwise be 16*initialInterval.
+	assert.GreaterOrEqual(t, delays[2], initialInterval)
+	assert.Less(t, delays[2], 16*initialInterval)
+}
+
+// When a finite policy runs out right after an UNAVAILABLE response, the
+// delay it already scheduled is still honored before reconnecting.
+func TestWSClientUnavailableExhaustedPolicyHonorsScheduledDelay(t *testing.T) {
+	srv := internal.StartMockServer(t)
+	t.Cleanup(srv.Close)
+
+	connectedAt := make(chan time.Time, 10)
+	srv.SetOnConnect(func(*http.Request) { connectedAt <- time.Now() })
+	srv.SetOnMessage(func(msg *protobufs.AgentToServer) *protobufs.ServerToAgent {
+		if msg.GetAgentDisconnect() != nil {
+			return nil
+		}
+		return &protobufs.ServerToAgent{ErrorResponse: &protobufs.ServerErrorResponse{
+			Type: protobufs.ServerErrorResponseType_ServerErrorResponseType_Unavailable,
+		}}
+	})
+
+	const delay = 300 * time.Millisecond
+	client := NewWebSocket(nil)
+	startClient(t, types.StartSettings{
+		OpAMPServerURL: "ws://" + srv.Endpoint,
+		BackoffPolicy:  func() types.BackoffPolicy { return &seqPolicy{intervals: []time.Duration{delay}} },
+	}, client)
+	t.Cleanup(func() { assert.NoError(t, client.Stop(context.Background())) })
+
+	require.Eventually(t, func() bool { return len(connectedAt) >= 2 }, 5*time.Second, 10*time.Millisecond)
+	first := <-connectedAt
+	assert.GreaterOrEqual(t, (<-connectedAt).Sub(first), delay)
 }

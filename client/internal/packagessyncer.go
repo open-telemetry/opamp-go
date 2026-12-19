@@ -59,7 +59,7 @@ func NewPackagesSyncer(
 // Sync performs the package syncing process.
 func (s *packagesSyncer) Sync(ctx context.Context) error {
 	// Prepare package statuses.
-	// Grab a lock to make sure that package statuses are not overriden by
+	// Grab a lock to make sure that package statuses are not overridden by
 	// another call to Sync running in parallel.
 	// In case Sync returns early with an error, take care of unlocking the
 	// mutex in this goroutine; otherwise it will be unlocked at the end
