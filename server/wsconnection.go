@@ -99,7 +99,8 @@ func (c *wsConnection) Send(ctx context.Context, message *protobufs.ServerToAgen
 	if state := c.signing.Load(); state != nil {
 		// A heartbeat response (instance_uid only) MAY be sent unsigned.
 		if internal.IsHeartbeatServerToAgent(message) {
-			return internal.WriteWSMessage(c.wsConn, message, c.maxMessageSize)
+			_, err := internal.WriteWSMessage(c.wsConn, message, c.maxMessageSize)
+			return err
 		}
 		if len(message.InstanceUid) == 0 {
 			return ErrInstanceUidRequired
@@ -108,14 +109,15 @@ func (c *wsConnection) Send(ctx context.Context, message *protobufs.ServerToAgen
 		if err != nil {
 			return err
 		}
-		if err := internal.WriteWSMessage(c.wsConn, env, c.maxMessageSize); err != nil {
+		if _, err := internal.WriteWSMessage(c.wsConn, env, c.maxMessageSize); err != nil {
 			return err
 		}
 		state.markDelivered(env)
 		return nil
 	}
 
-	return internal.WriteWSMessage(c.wsConn, message, c.maxMessageSize)
+	_, err := internal.WriteWSMessage(c.wsConn, message, c.maxMessageSize)
+	return err
 }
 
 func (c *wsConnection) Disconnect() error {

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
 	"github.com/open-telemetry/opamp-go/client/types"
 	"github.com/open-telemetry/opamp-go/internal"
 	"github.com/open-telemetry/opamp-go/protobufs"
@@ -27,6 +28,8 @@ type wsReceiver struct {
 
 	// Indicates that the receiver has fully stopped.
 	stopped chan struct{}
+	// err is the error that caused the receiver to stop, if any.
+	err error
 
 	onThrottle func()
 	retryAfter internal.OptionalDuration
@@ -92,6 +95,13 @@ func (r *wsReceiver) IsStopped() <-chan struct{} {
 	return r.stopped
 }
 
+// Err returns the error that caused the receiver loop to exit, or nil if it
+// exited because its context was cancelled.
+// Err can be called only after IsStopped() is signalled.
+func (r *wsReceiver) Err() error {
+	return r.err
+}
+
 // WasAttestationFailure reports whether the receiver stopped on an
 // attestation failure. Only valid after <-IsStopped() returns.
 func (r *wsReceiver) WasAttestationFailure() bool {
@@ -132,6 +142,7 @@ func (r *wsReceiver) RetryAfter() time.Duration {
 func (r *wsReceiver) ReceiverLoop(ctx context.Context) {
 	type receivedMessage struct {
 		message *protobufs.ServerToAgent
+		size    int
 		err     error
 	}
 
@@ -149,8 +160,8 @@ func (r *wsReceiver) ReceiverLoop(ctx context.Context) {
 			// To stop this goroutine, close the websocket connection
 			go func() {
 				var message protobufs.ServerToAgent
-				err := r.receiveMessage(ctx, &message)
-				result <- receivedMessage{&message, err}
+				size, err := r.receiveMessage(ctx, &message)
+				result <- receivedMessage{&message, size, err}
 			}()
 
 			select {
@@ -176,7 +187,11 @@ func (r *wsReceiver) ReceiverLoop(ctx context.Context) {
 							r.connectionError = true
 						}
 					}
+					r.err = res.err
 					return
+				}
+				if r.callbacks.OnMessageReceived != nil {
+					r.callbacks.OnMessageReceived(ctx, res.message, res.size)
 				}
 				if r.retryAfter.Defined || r.unavailable {
 					// Keep reading for the WebSocket close handshake.
@@ -198,20 +213,22 @@ func (r *wsReceiver) ReceiverLoop(ctx context.Context) {
 	}
 }
 
-func (r *wsReceiver) receiveMessage(ctx context.Context, msg *protobufs.ServerToAgent) error {
+// receiveMessage reads and decodes one message. It returns the length of the
+// received Protobuf payload, without the OpAMP WebSocket header.
+func (r *wsReceiver) receiveMessage(ctx context.Context, msg *protobufs.ServerToAgent) (int, error) {
 	mt, bytes, err := r.conn.ReadMessage()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if mt != websocket.BinaryMessage {
-		return fmt.Errorf("unsupported message type: %v", mt)
+		return 0, fmt.Errorf("unsupported message type: %v", mt)
 	}
 	protoBytes, err := internal.StripWSMessageHeader(bytes)
 	if err != nil {
-		return fmt.Errorf("cannot decode received message: %w", err)
+		return 0, fmt.Errorf("cannot decode received message: %w", err)
 	}
 	if err := unwrapServerToAgent(ctx, r.attestation, protoBytes, msg); err != nil {
-		return fmt.Errorf("cannot decode received message: %w", err)
+		return 0, fmt.Errorf("cannot decode received message: %w", err)
 	}
-	return nil
+	return len(protoBytes), nil
 }

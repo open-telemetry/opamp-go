@@ -431,12 +431,60 @@ func TestReceiveMessage(t *testing.T) {
 			state.SetCapabilities(&capabilities)
 			rec := NewWSReceiver(&internal.NopLogger{}, callbacks, conn, NewSender(&internal.NopLogger{}), state, nil, new(sync.Mutex), time.Second, nil, "", nil)
 
-			err = rec.receiveMessage(context.Background(), &protobufs.ServerToAgent{})
+			_, err = rec.receiveMessage(context.Background(), &protobufs.ServerToAgent{})
 			if tc.hasError {
 				assert.Error(t, err)
 			} else {
 				assert.NoError(t, err)
 			}
+		})
+	}
+}
+
+func TestReceiveMessageReturnsReceivedPayloadSize(t *testing.T) {
+	// Field 1 (instance_uid) appears twice. Decoding keeps the last value, so
+	// re-encoding the decoded message gives fewer bytes than were received.
+	payload := []byte{
+		0x0a, 0x02, 0x01, 0x02,
+		0x0a, 0x02, 0x03, 0x04,
+	}
+	decoded := &protobufs.ServerToAgent{}
+	require.NoError(t, proto.Unmarshal(payload, decoded))
+	require.Less(t, proto.Size(decoded), len(payload))
+
+	tests := []struct {
+		name    string
+		message []byte
+	}{
+		{name: "with header", message: append([]byte{0x00}, payload...)},
+		{name: "without header", message: payload},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upgrader := websocket.Upgrader{}
+				conn, err := upgrader.Upgrade(w, r, nil)
+				require.NoError(t, err)
+				require.NoError(t, conn.WriteMessage(websocket.BinaryMessage, tc.message))
+			}))
+			defer srv.Close()
+
+			u, err := url.Parse(srv.URL)
+			require.NoError(t, err)
+			conn, _, err := websocket.DefaultDialer.DialContext(t.Context(), "ws://"+u.Host, nil)
+			require.NoError(t, err)
+			defer conn.Close()
+
+			callbacks := types.Callbacks{}
+			callbacks.SetDefaults()
+			rec := NewWSReceiver(&internal.NopLogger{}, callbacks, conn, NewSender(&internal.NopLogger{}), &ClientSyncedState{}, nil, new(sync.Mutex), time.Second, nil, "", nil)
+
+			msg := &protobufs.ServerToAgent{}
+			size, err := rec.receiveMessage(context.Background(), msg)
+			require.NoError(t, err)
+			assert.Equal(t, len(payload), size)
+			assert.Equal(t, []byte{0x03, 0x04}, msg.InstanceUid)
 		})
 	}
 }
