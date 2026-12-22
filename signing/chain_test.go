@@ -96,6 +96,55 @@ func TestValidateChainRejections(t *testing.T) {
 	})
 }
 
+// TestValidateChainNamesExpiredCertificate checks that an expired chain names
+// the certificate that expired: the signing certificate, an intermediate CA
+// or the trust anchor.
+func TestValidateChainNamesExpiredCertificate(t *testing.T) {
+	now := time.Now()
+	soon, later := now.Add(5*24*time.Hour), now.Add(20*24*time.Hour)
+	checkAt := now.Add(6 * 24 * time.Hour)
+
+	for _, tc := range []struct {
+		name                                      string
+		rootNotAfter, interNotAfter, leafNotAfter time.Time
+		// sendRoot adds the root to the delivered chain, which the spec
+		// forbids but TLS full-chain habits produce.
+		sendRoot    bool
+		wantInError string
+	}{
+		{"signing certificate", later, later, soon, false, `signing certificate "CN=test leaf"`},
+		{"intermediate CA", later, soon, later, false, `intermediate CA "CN=test intermediate"`},
+		{"trust anchor", soon, later, later, false, `trust anchor "CN=test root"`},
+		{"trust anchor also delivered", soon, later, later, true, `trust anchor "CN=test root"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, rootKey, err := GenerateCA(AlgorithmECDSAP256SHA256, CertOptions{CommonName: "test root", NotAfter: tc.rootNotAfter})
+			require.NoError(t, err)
+			interKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			require.NoError(t, err)
+			inter := issueCert(t, &x509.Certificate{
+				Subject:               pkix.Name{CommonName: "test intermediate"},
+				NotAfter:              tc.interNotAfter,
+				IsCA:                  true,
+				BasicConstraintsValid: true,
+				KeyUsage:              x509.KeyUsageCertSign,
+			}, root, &interKey.PublicKey, rootKey)
+			leaf, _, err := GenerateLeaf(AlgorithmECDSAP256SHA256, inter, interKey, CertOptions{
+				CommonName: "test leaf", NotAfter: tc.leafNotAfter, DNSNames: []string{testHost},
+			})
+			require.NoError(t, err)
+
+			chain := ders(inter, leaf)
+			if tc.sendRoot {
+				chain = ders(root, inter, leaf)
+			}
+			_, err = ValidateChain(t.Context(), chain, rootPool(root), checkAt, testHost)
+			assert.ErrorIs(t, err, ErrChainValidation)
+			assert.ErrorContains(t, err, tc.wantInError)
+		})
+	}
+}
+
 func TestValidateChainTrustAnchorEKU(t *testing.T) {
 	// An anchor restricted to code signing is fine.
 	key, err := newKey(AlgorithmECDSAP256SHA256)

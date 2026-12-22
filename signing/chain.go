@@ -163,6 +163,10 @@ func verifyParsedChain(certs []*x509.Certificate, roots *x509.CertPool, now time
 		if errors.As(err, &hostErr) {
 			return nil, fmt.Errorf("%w: %v", ErrHostnameMismatch, err)
 		}
+		var invalidErr x509.CertificateInvalidError
+		if errors.As(err, &invalidErr) && invalidErr.Reason == x509.Expired && invalidErr.Cert != nil {
+			return nil, fmt.Errorf("%w: %s %q: %v", ErrChainValidation, chainRole(invalidErr.Cert, certs), certificateName(invalidErr.Cert), err)
+		}
 		return nil, fmt.Errorf("%w: %v", ErrChainValidation, err)
 	}
 	if !listsCodeSigning(leaf) {
@@ -180,4 +184,32 @@ func verifyParsedChain(certs []*x509.Certificate, roots *x509.CertPool, now time
 	}
 	anchor := chains[0][len(chains[0])-1]
 	return nil, fmt.Errorf("%w: %w: %s", ErrChainValidation, ErrTrustAnchorServerAuth, anchor.Subject)
+}
+
+// chainRole names cert's place in a chain whose delivered certificates are
+// certs (intermediates first, leaf last): the trust anchor, which is
+// self-signed even when the server also delivers it, the signing
+// certificate, or an intermediate CA.
+func chainRole(cert *x509.Certificate, certs []*x509.Certificate) string {
+	if isSelfSigned(cert) {
+		return "trust anchor"
+	}
+	for i, c := range certs {
+		if c.Equal(cert) {
+			if i == len(certs)-1 {
+				return "signing certificate"
+			}
+			return "intermediate CA"
+		}
+	}
+	return "trust anchor"
+}
+
+// certificateName returns cert's Subject, or its serial number when the
+// Subject is empty, so an error can always name the certificate.
+func certificateName(cert *x509.Certificate) string {
+	if name := cert.Subject.String(); name != "" {
+		return name
+	}
+	return "serial " + cert.SerialNumber.String()
 }
