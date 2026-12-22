@@ -439,3 +439,36 @@ func TestAttestationE2EUnavailableBacksOff(t *testing.T) {
 	// Consecutive UNAVAILABLE responses increase the delay.
 	assert.GreaterOrEqual(t, connects[2].Sub(connects[1]), 4*initialInterval)
 }
+
+type blockingStore struct {
+	signing.TOFUStore
+	saving  chan struct{}
+	unblock chan struct{}
+}
+
+func (s *blockingStore) Save(pemBytes []byte) error {
+	close(s.saving)
+	<-s.unblock
+	return s.TOFUStore.Save(pemBytes)
+}
+
+func TestAttestationE2EStopWhileTOFUSaveBlocks(t *testing.T) {
+	pki := newE2EPKI(t)
+	srv := startE2EServer(t, testhelpers.GetAvailableLocalAddress(), e2eServerOpts{signer: pki.signer})
+	store := &blockingStore{
+		TOFUStore: signing.NewFileTOFUStore(filepath.Join(t.TempDir(), "anchor.pem")),
+		saving:    make(chan struct{}),
+		unblock:   make(chan struct{}),
+	}
+	t.Cleanup(func() { close(store.unblock) })
+	c := startE2EClient(t, transports[0], srv.addr, signing.TOFUAnchor(store), attestedCaps)
+	<-store.saving
+
+	stopped := make(chan struct{})
+	go func() { c.stop(); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-time.After(defaultShutdownTimeout + 5*time.Second):
+		t.Fatal("Stop is blocked by the TOFUStore")
+	}
+}
