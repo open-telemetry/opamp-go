@@ -332,6 +332,7 @@ func (c *wsClient) tryConnectOnce(ctx context.Context) (retryAfter sharedinterna
 			if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 				redirecting = true
 				if err := c.handleRedirect(ctx, resp); err != nil {
+					c.responseChain = nil
 					return duration, err
 				}
 			} else {
@@ -343,6 +344,7 @@ func (c *wsClient) tryConnectOnce(ctx context.Context) (retryAfter sharedinterna
 	}
 
 	// Successfully connected.
+	c.responseChain = nil
 	if c.maxMessageSize >= 0 {
 		conn.SetReadLimit(c.maxMessageSize)
 	}
