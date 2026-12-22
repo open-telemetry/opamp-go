@@ -189,11 +189,6 @@ func TOFUAnchorFromPEM(pemBytes []byte) (*LocalVerifier, []byte, error) {
 	if hasServerAuth(cert) {
 		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidTOFUAnchor, ErrTrustAnchorServerAuth)
 	}
-	pool := x509.NewCertPool()
-	pool.AddCert(cert)
-	v, err := NewLocalVerifier(pool)
-	if err != nil {
-		return nil, nil, err
-	}
+	v := newLocalVerifierFromAnchors([]*x509.Certificate{cert})
 	return v, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}), nil
 }
