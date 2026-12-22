@@ -192,6 +192,56 @@ func TestWSClientResponseMessageSizeLimit(t *testing.T) {
 	assert.ErrorContains(t, err, "read limit")
 }
 
+func TestTryConnectOnceCallsOnConnectFailedOnce(t *testing.T) {
+	newClient := func(t *testing.T, serverURL string, onConnectFailed func(context.Context, error)) *wsClient {
+		t.Helper()
+		u, err := url.Parse(serverURL)
+		require.NoError(t, err)
+		u.Scheme = "ws"
+		client := NewWebSocket(nil)
+		client.url = u
+		client.dialer = *websocket.DefaultDialer
+		client.getHeader = func() http.Header { return http.Header{} }
+		client.common.Callbacks = types.Callbacks{
+			OnConnect:       func(context.Context) {},
+			OnConnectFailed: onConnectFailed,
+		}
+		return client
+	}
+
+	t.Run("connection refused", func(t *testing.T) {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		addr := listener.Addr().String()
+		require.NoError(t, listener.Close())
+
+		var calls atomic.Int64
+		client := newClient(t, "ws://"+addr, func(context.Context, error) {
+			calls.Add(1)
+		})
+
+		_, err = client.tryConnectOnce(context.Background())
+		require.Error(t, err)
+		assert.EqualValues(t, 1, calls.Load())
+	})
+
+	t.Run("non-redirect HTTP response", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		t.Cleanup(server.Close)
+
+		var calls atomic.Int64
+		client := newClient(t, server.URL, func(context.Context, error) {
+			calls.Add(1)
+		})
+
+		_, err := client.tryConnectOnce(context.Background())
+		require.Error(t, err)
+		assert.EqualValues(t, 1, calls.Load())
+	})
+}
+
 func TestDisconnectWSByServer(t *testing.T) {
 	// Start a Server.
 	srv := internal.StartMockServer(t)
