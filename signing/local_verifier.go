@@ -26,6 +26,15 @@ func NewLocalVerifier(roots *x509.CertPool) (*LocalVerifier, error) {
 	return &LocalVerifier{roots: roots}, nil
 }
 
+// newLocalVerifierFromAnchors constructs a LocalVerifier trusting anchors.
+func newLocalVerifierFromAnchors(anchors []*x509.Certificate) *LocalVerifier {
+	pool := x509.NewCertPool()
+	for _, cert := range anchors {
+		pool.AddCert(cert)
+	}
+	return &LocalVerifier{roots: pool}
+}
+
 // ValidateChain implements [Verifier] using the package-level [ValidateChain].
 func (v *LocalVerifier) ValidateChain(ctx context.Context, chainDER [][]byte, now time.Time, dnsName string) (*VerifiedCertificate, error) {
 	if err := ctx.Err(); err != nil {
