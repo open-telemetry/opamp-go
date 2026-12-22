@@ -83,7 +83,9 @@ func (r *receivedProcessor) isOtherAgent(msg *protobufs.ServerToAgent) bool {
 // the received message and performs any processing necessary based on what fields are set.
 // This function will call any relevant callbacks.
 // It reports whether the server is unavailable and any retry delay it supplied.
-func (r *receivedProcessor) ProcessReceivedMessage(ctx context.Context, msg *protobufs.ServerToAgent) (retryAfter internal.OptionalDuration, unavailable bool) {
+// payloadTrustVerified reports whether msg was signed and its signature
+// verified; OnMessage receives it as MessageData.PayloadTrustVerified.
+func (r *receivedProcessor) ProcessReceivedMessage(ctx context.Context, msg *protobufs.ServerToAgent, payloadTrustVerified bool) (retryAfter internal.OptionalDuration, unavailable bool) {
 	if r.isOtherAgent(msg) {
 		r.callbacks.OnOtherAgentMessage(ctx, msg)
 		return internal.OptionalDuration{}, false
@@ -101,7 +103,10 @@ func (r *receivedProcessor) ProcessReceivedMessage(ctx context.Context, msg *pro
 		}
 	}
 
-	msgData := &types.MessageData{Flags: protobufs.ServerToAgentFlags(msg.Flags)}
+	msgData := &types.MessageData{
+		Flags:                protobufs.ServerToAgentFlags(msg.Flags),
+		PayloadTrustVerified: payloadTrustVerified,
+	}
 	scheduled := false
 
 	if msg.RemoteConfig != nil {

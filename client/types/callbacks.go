@@ -51,6 +51,16 @@ type MessageData struct {
 
 	// CustomMessage contains a custom message sent by the server.
 	CustomMessage *protobufs.CustomMessage
+
+	// PayloadTrustVerified is true if the message was signed and its
+	// signature verified under the payload trust anchor
+	// (StartSettings.PayloadTrustProvider). It is false for an unsigned
+	// heartbeat (instance_uid only), which a Server may send, and when
+	// payload trust verification is off. A message that fails verification
+	// is never delivered. With TOFU, the message that delivers the anchor is
+	// reported true: it is verified under the anchor it delivers. Commands go
+	// to OnCommand and are not reported here.
+	PayloadTrustVerified bool
 }
 
 // Callbacks contains functions that are executed when the client encounters

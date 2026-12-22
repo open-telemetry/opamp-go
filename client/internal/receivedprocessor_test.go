@@ -40,7 +40,7 @@ func TestOtherAgentMessage(t *testing.T) {
 		r.ProcessReceivedMessage(context.Background(), &protobufs.ServerToAgent{
 			InstanceUid: uid,
 			Command:     &protobufs.ServerToAgentCommand{Type: protobufs.CommandType_CommandType_Restart},
-		})
+		}, false)
 		require.Equal(t, 1, others-o+restarts-own, "processed exactly once")
 		return restarts > own
 	}
@@ -54,7 +54,7 @@ func TestOtherAgentMessage(t *testing.T) {
 	r.ProcessReceivedMessage(context.Background(), &protobufs.ServerToAgent{
 		InstanceUid:         a[:],
 		AgentIdentification: &protobufs.AgentIdentification{NewInstanceUid: b[:]},
-	})
+	}, false)
 	require.Equal(t, b[:], sender.NextMessage().InstanceUid())
 	assert.True(t, restart(a[:]), "the uid used earlier on this connection")
 	assert.True(t, restart(b[:]), "the new uid")
@@ -65,7 +65,7 @@ func TestOtherAgentMessage(t *testing.T) {
 	r.ProcessReceivedMessage(context.Background(), &protobufs.ServerToAgent{
 		InstanceUid:         other[:],
 		AgentIdentification: &protobufs.AgentIdentification{NewInstanceUid: other[:]},
-	})
+	}, false)
 	assert.Equal(t, b[:], sender.NextMessage().InstanceUid())
 
 	// On the next connection, the uid used before is another agent's.

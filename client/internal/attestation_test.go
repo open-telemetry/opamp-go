@@ -28,8 +28,12 @@ func TestUnwrapServerToAgent_UnsignedHeartbeatAccepted(t *testing.T) {
 	raw := mustMarshal(t, &protobufs.ServerToAgent{InstanceUid: uid})
 
 	var msg protobufs.ServerToAgent
-	if err := unwrapServerToAgent(context.Background(), state, raw, &msg); err != nil {
+	payloadTrustVerified, err := unwrapServerToAgent(context.Background(), state, raw, &msg)
+	if err != nil {
 		t.Fatalf("expected heartbeat to be accepted, got %v", err)
+	}
+	if payloadTrustVerified {
+		t.Fatalf("an unsigned heartbeat must not be reported as verified")
 	}
 	if string(msg.InstanceUid) != string(uid) {
 		t.Fatalf("instance_uid = %q, want %q", msg.InstanceUid, uid)
@@ -53,7 +57,7 @@ func TestUnwrapServerToAgent_UnsignedNonHeartbeatRejected(t *testing.T) {
 			raw := mustMarshal(t, sta)
 
 			var msg protobufs.ServerToAgent
-			err := unwrapServerToAgent(context.Background(), state, raw, &msg)
+			_, err := unwrapServerToAgent(context.Background(), state, raw, &msg)
 			if !errors.Is(err, ErrUnsignedNonHeartbeat) {
 				t.Fatalf("err = %v, want ErrUnsignedNonHeartbeat", err)
 			}
@@ -75,7 +79,7 @@ func TestUnwrapServerToAgent_EnvelopeWithSignatureNoPayload(t *testing.T) {
 	raw := mustMarshal(t, &protobufs.SignedServerToAgent{Signature: []byte{0x01, 0x02}})
 
 	var msg protobufs.ServerToAgent
-	err := unwrapServerToAgent(context.Background(), state, raw, &msg)
+	_, err := unwrapServerToAgent(context.Background(), state, raw, &msg)
 	if !errors.Is(err, ErrMissingPayload) {
 		t.Fatalf("err = %v, want ErrMissingPayload", err)
 	}
@@ -88,8 +92,12 @@ func TestUnwrapServerToAgent_NilStatePassthrough(t *testing.T) {
 	raw := mustMarshal(t, &protobufs.ServerToAgent{InstanceUid: []byte("x"), Flags: 7})
 
 	var msg protobufs.ServerToAgent
-	if err := unwrapServerToAgent(context.Background(), nil, raw, &msg); err != nil {
+	payloadTrustVerified, err := unwrapServerToAgent(context.Background(), nil, raw, &msg)
+	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
+	}
+	if payloadTrustVerified {
+		t.Fatalf("a message without attestation must not be reported as verified")
 	}
 	if msg.Flags != 7 {
 		t.Fatalf("flags = %d, want 7", msg.Flags)

@@ -305,6 +305,54 @@ func TestAttestationE2EAgentWithoutAttestation(t *testing.T) {
 
 			c.requireReceived(t, "server")
 			assert.False(t, srv.sawRequires.Load())
+			for _, msg := range c.receivedMessages() {
+				assert.False(t, msg.payloadTrustVerified, "message %+v reported as verified without attestation", msg)
+			}
+		})
+	}
+}
+
+// OnMessage reports a signed message as verified and an unsigned heartbeat
+// as not verified, so an Agent can tell a trusted Server from any Server.
+func TestAttestationE2EPayloadTrustVerified(t *testing.T) {
+	for _, tr := range transports {
+		t.Run(tr.name, func(t *testing.T) {
+			pki := newE2EPKI(t)
+			srv := startE2EServer(t, testhelpers.GetAvailableLocalAddress(), e2eServerOpts{
+				signer: pki.signer,
+				// Over HTTP, the nil responses after the first go out as
+				// unsigned heartbeats.
+				onMessage: func(n int32, _ *protobufs.AgentToServer) *protobufs.ServerToAgent {
+					if n == 1 {
+						return &protobufs.ServerToAgent{RemoteConfig: remoteConfig("signed")}
+					}
+					return nil
+				},
+			})
+			c := startE2EClient(t, tr, srv.addr, pki.fixedAnchor(t), attestedCaps)
+			c.requireReceived(t, "signed")
+			if tr.name == "ws" {
+				// A push with only instance_uid goes out as an unsigned heartbeat.
+				srv.send(t, &protobufs.ServerToAgent{})
+			}
+
+			require.Eventually(t, func() bool {
+				for _, msg := range c.receivedMessages() {
+					if msg.configName == "" && !msg.payloadTrustVerified {
+						return true
+					}
+				}
+				return false
+			}, e2eTimeout, 10*time.Millisecond, "client did not deliver an unverified heartbeat")
+			for _, msg := range c.receivedMessages() {
+				if msg.configName == "signed" {
+					assert.True(t, msg.payloadTrustVerified, "signed message not reported as verified")
+				}
+				if msg.configName == "" {
+					assert.False(t, msg.payloadTrustVerified, "heartbeat reported as verified")
+				}
+			}
+			assert.Zero(t, c.logger.attestationFailures.Load())
 		})
 	}
 }
