@@ -96,26 +96,31 @@ func TestValidateChainRejections(t *testing.T) {
 	})
 }
 
-// TestValidateChainNamesExpiredCertificate checks that an expired chain names
-// the certificate that expired: the signing certificate, an intermediate CA
-// or the trust anchor.
-func TestValidateChainNamesExpiredCertificate(t *testing.T) {
+// TestValidateChainNamesCertificateOutsideValidity checks that a chain with a
+// certificate that has expired or is not yet valid names that certificate:
+// the signing certificate, an intermediate CA or the trust anchor.
+func TestValidateChainNamesCertificateOutsideValidity(t *testing.T) {
 	now := time.Now()
 	soon, later := now.Add(5*24*time.Hour), now.Add(20*24*time.Hour)
 	checkAt := now.Add(6 * 24 * time.Hour)
+	// issuedAfterCheck starts the leaf's validity after checkAt, as for a
+	// freshly issued leaf that reaches an agent whose clock is behind.
+	issued, issuedAfterCheck := now.Add(-time.Hour), checkAt.Add(time.Hour)
 
 	for _, tc := range []struct {
-		name                                      string
-		rootNotAfter, interNotAfter, leafNotAfter time.Time
+		name                        string
+		rootNotAfter, interNotAfter time.Time
+		leafNotBefore, leafNotAfter time.Time
 		// sendRoot adds the root to the delivered chain, which the spec
 		// forbids but TLS full-chain habits produce.
 		sendRoot    bool
 		wantInError string
 	}{
-		{"signing certificate", later, later, soon, false, `signing certificate "CN=test leaf"`},
-		{"intermediate CA", later, soon, later, false, `intermediate CA "CN=test intermediate"`},
-		{"trust anchor", soon, later, later, false, `trust anchor "CN=test root"`},
-		{"trust anchor also delivered", soon, later, later, true, `trust anchor "CN=test root"`},
+		{"signing certificate expired", later, later, issued, soon, false, `signing certificate "CN=test leaf"`},
+		{"signing certificate not yet valid", later, later, issuedAfterCheck, later, false, `signing certificate "CN=test leaf"`},
+		{"intermediate CA expired", later, soon, issued, later, false, `intermediate CA "CN=test intermediate"`},
+		{"trust anchor expired", soon, later, issued, later, false, `trust anchor "CN=test root"`},
+		{"trust anchor expired and also delivered", soon, later, issued, later, true, `trust anchor "CN=test root"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root, rootKey, err := GenerateCA(AlgorithmECDSAP256SHA256, CertOptions{CommonName: "test root", NotAfter: tc.rootNotAfter})
@@ -130,7 +135,7 @@ func TestValidateChainNamesExpiredCertificate(t *testing.T) {
 				KeyUsage:              x509.KeyUsageCertSign,
 			}, root, &interKey.PublicKey, rootKey)
 			leaf, _, err := GenerateLeaf(AlgorithmECDSAP256SHA256, inter, interKey, CertOptions{
-				CommonName: "test leaf", NotAfter: tc.leafNotAfter, DNSNames: []string{testHost},
+				CommonName: "test leaf", NotBefore: tc.leafNotBefore, NotAfter: tc.leafNotAfter, DNSNames: []string{testHost},
 			})
 			require.NoError(t, err)
 
