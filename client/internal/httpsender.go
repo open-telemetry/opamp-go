@@ -518,7 +518,8 @@ func (h *HTTPSender) receiveResponse(ctx context.Context, resp *http.Response) b
 	}
 
 	var response protobufs.ServerToAgent
-	if err := unwrapServerToAgent(ctx, h.attestation, msgBytes, &response); err != nil {
+	payloadTrustVerified, err := unwrapServerToAgent(ctx, h.attestation, msgBytes, &response)
+	if err != nil {
 		// There is no connection to terminate: drop the response and
 		// Reset, so the next poll redoes the trust-chain handshake.
 		if h.attestation != nil && isAttestationFailure(err) {
@@ -530,7 +531,7 @@ func (h *HTTPSender) receiveResponse(ctx context.Context, resp *http.Response) b
 		return false
 	}
 
-	h.receiveProcessor.ProcessReceivedMessage(ctx, &response)
+	h.receiveProcessor.ProcessReceivedMessage(ctx, &response, payloadTrustVerified)
 	return false
 }
 

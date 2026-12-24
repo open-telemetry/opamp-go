@@ -75,6 +75,41 @@ func TestFileTOFUStoreErrors(t *testing.T) {
 	assert.False(t, errors.Is(err, os.ErrNotExist))
 }
 
+func TestFileTOFUStoreCheckSave(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, NewFileTOFUStore(filepath.Join(dir, "anchor.pem")).CheckSave())
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Empty(t, entries, "CheckSave left probe files behind")
+
+	// An empty path would probe the working directory, which Save cannot use.
+	err = NewFileTOFUStore("").CheckSave()
+	assert.ErrorIs(t, err, ErrTOFUStoreSave)
+
+	missingDir := filepath.Join(dir, "missing-dir")
+	err = NewFileTOFUStore(filepath.Join(missingDir, "anchor.pem")).CheckSave()
+	assert.ErrorIs(t, err, ErrTOFUStoreSave)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+	assert.ErrorContains(t, err, missingDir)
+}
+
+func TestFileTOFUStoreCheckSaveReadOnlyDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory permissions do not prevent writes on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root can write to a read-only directory")
+	}
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	err := NewFileTOFUStore(filepath.Join(dir, "anchor.pem")).CheckSave()
+	assert.ErrorIs(t, err, ErrTOFUStoreSave)
+	assert.ErrorIs(t, err, os.ErrPermission)
+	assert.ErrorContains(t, err, dir)
+}
+
 func TestFileTOFUStoreConcurrentSave(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "anchor.pem")
 	const n = 32

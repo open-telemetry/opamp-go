@@ -2,11 +2,14 @@ package internal
 
 import (
 	"context"
+	"encoding/pem"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -95,6 +98,65 @@ func TestPrepareStartPayloadTrust(t *testing.T) {
 			require.ErrorIs(t, c.PrepareStart(ctx, startSettings(tc.provider)), tc.want)
 		})
 	}
+}
+
+// errorRecordingLogger records the messages logged with Errorf.
+type errorRecordingLogger struct {
+	sharedinternal.NopLogger
+	mu            sync.Mutex
+	errorMessages []string
+}
+
+func (l *errorRecordingLogger) Errorf(_ context.Context, format string, v ...interface{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.errorMessages = append(l.errorMessages, fmt.Sprintf(format, v...))
+}
+
+// An anchor that is not valid now may only mean the clock is wrong at boot,
+// so Start succeeds and the client logs it.
+func TestPrepareStartLogsTrustAnchorNotValidNow(t *testing.T) {
+	ctx := context.Background()
+	newProvider := func(t *testing.T, notBefore, notAfter time.Time) signing.PayloadTrustProvider {
+		t.Helper()
+		ca, _, err := signing.GenerateCA(signing.AlgorithmECDSAP256SHA256, signing.CertOptions{
+			CommonName: "test root", NotBefore: notBefore, NotAfter: notAfter,
+		})
+		require.NoError(t, err)
+		v, err := signing.VerifierFromPEM(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw}))
+		require.NoError(t, err)
+		return signing.FixedAnchor(v)
+	}
+
+	t.Run("expired", func(t *testing.T) {
+		logger := &errorRecordingLogger{}
+		c := newTestClientCommon(t, requiresAttestation)
+		c.Logger = logger
+		provider := newProvider(t, time.Now().Add(-48*time.Hour), time.Now().Add(-24*time.Hour))
+		require.NoError(t, c.PrepareStart(ctx, startSettings(provider)))
+		require.Len(t, logger.errorMessages, 1)
+		assert.Contains(t, logger.errorMessages[0], "CN=test root")
+	})
+
+	t.Run("expired, wrapped verifier", func(t *testing.T) {
+		logger := &errorRecordingLogger{}
+		c := newTestClientCommon(t, requiresAttestation)
+		c.Logger = logger
+		v, err := newProvider(t, time.Now().Add(-48*time.Hour), time.Now().Add(-24*time.Hour)).Verifier()
+		require.NoError(t, err)
+		wrapped := struct{ *signing.LocalVerifier }{v.(*signing.LocalVerifier)}
+		require.NoError(t, c.PrepareStart(ctx, startSettings(signing.FixedAnchor(wrapped))))
+		assert.Len(t, logger.errorMessages, 1)
+	})
+
+	t.Run("valid", func(t *testing.T) {
+		logger := &errorRecordingLogger{}
+		c := newTestClientCommon(t, requiresAttestation)
+		c.Logger = logger
+		provider := newProvider(t, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+		require.NoError(t, c.PrepareStart(ctx, startSettings(provider)))
+		assert.Empty(t, logger.errorMessages)
+	})
 }
 
 func TestSetCapabilitiesValidatesPayloadTrustWhenStarted(t *testing.T) {

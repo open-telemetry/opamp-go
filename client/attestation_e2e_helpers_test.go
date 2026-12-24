@@ -219,6 +219,15 @@ type e2eClient struct {
 
 	mu      sync.Mutex
 	configs []string
+	// messages records every OnMessage call, in order.
+	messages []receivedMessage
+}
+
+// receivedMessage is what the client delivered to OnMessage: the RemoteConfig
+// name, if any, and whether the message's signature was verified.
+type receivedMessage struct {
+	configName           string
+	payloadTrustVerified bool
 }
 
 type transport struct {
@@ -247,11 +256,14 @@ func startE2EClient(t *testing.T, tr transport, addr string, provider signing.Pa
 		PayloadTrustProvider: provider,
 		Callbacks: types.Callbacks{
 			OnMessage: func(_ context.Context, msg *types.MessageData) {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				received := receivedMessage{payloadTrustVerified: msg.PayloadTrustVerified}
 				if msg.RemoteConfig != nil {
-					c.mu.Lock()
-					c.configs = append(c.configs, string(msg.RemoteConfig.ConfigHash))
-					c.mu.Unlock()
+					received.configName = string(msg.RemoteConfig.ConfigHash)
+					c.configs = append(c.configs, received.configName)
 				}
+				c.messages = append(c.messages, received)
 			},
 		},
 	}
@@ -274,6 +286,13 @@ func (c *e2eClient) received(name string) bool {
 		}
 	}
 	return false
+}
+
+// receivedMessages returns a copy of the messages delivered to OnMessage.
+func (c *e2eClient) receivedMessages() []receivedMessage {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]receivedMessage(nil), c.messages...)
 }
 
 func (c *e2eClient) configCount() int {

@@ -38,6 +38,8 @@ func FixedAnchor(v Verifier) PayloadTrustProvider {
 
 // TOFUAnchor returns a PayloadTrustProvider that enrolls the server's root CA
 // on first use and persists it in store; later startups load it from store.
+// While no anchor is stored, startup calls CheckSave if store implements
+// [TOFUSaveChecker].
 //
 // WARNING: TOFU provides no security on the first connection, where a
 // compromised server can install its own anchor. Use it only where that
@@ -65,13 +67,20 @@ type tofuAnchorProvider struct {
 var _ TOFUEnroller = tofuAnchorProvider{}
 
 // Verifier returns a verifier for the stored anchor, or (nil, nil) if none
-// has been enrolled yet.
+// has been enrolled yet. While none is, a store that implements
+// [TOFUSaveChecker], such as [FileTOFUStore], must pass CheckSave, so a
+// missing or unwritable directory fails startup instead of every enrollment.
 func (p tofuAnchorProvider) Verifier() (Verifier, error) {
 	anchorPEM, err := p.store.Load()
 	if err != nil {
 		return nil, err
 	}
 	if len(anchorPEM) == 0 {
+		if checker, ok := p.store.(TOFUSaveChecker); ok {
+			if err := checker.CheckSave(); err != nil {
+				return nil, err
+			}
+		}
 		return nil, nil
 	}
 	return storedVerifier(anchorPEM)

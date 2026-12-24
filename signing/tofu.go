@@ -23,6 +23,21 @@ type TOFUStore interface {
 	Save(pemBytes []byte) error
 }
 
+// TOFUSaveChecker is an optional interface for a [TOFUStore].
+// [FileTOFUStore] implements it.
+//
+// While no anchor is stored, [TOFUAnchor] calls CheckSave when the client
+// starts. If it returns an error, Start fails. So a store that cannot save
+// an anchor fails at startup, not at enrollment.
+//
+// A store that wraps another store must implement CheckSave too, or the
+// check is skipped. Embedding *FileTOFUStore does this; embedding the
+// TOFUStore interface does not.
+type TOFUSaveChecker interface {
+	// CheckSave returns an error if Save could not store an anchor.
+	CheckSave() error
+}
+
 // ErrTOFUStoreSave wraps failures to persist the TOFU trust anchor.
 var ErrTOFUStoreSave = errors.New("signing: save TOFU trust anchor")
 
@@ -31,11 +46,14 @@ var ErrTOFUStoreSave = errors.New("signing: save TOFU trust anchor")
 // it must be deleted before the Agent can enroll.
 var ErrTOFUAnchorFileEmpty = errors.New("signing: TOFU trust anchor file exists but is empty")
 
-// FileTOFUStore implements [TOFUStore] with a single PEM file, created with
-// 0o600 permissions on first Save. It is safe for concurrent use.
+// FileTOFUStore implements [TOFUStore] and [TOFUSaveChecker] with a single
+// PEM file, created with 0o600 permissions on first Save. It is safe for
+// concurrent use.
 type FileTOFUStore struct {
 	path string
 }
+
+var _ TOFUSaveChecker = (*FileTOFUStore)(nil)
 
 // NewFileTOFUStore returns a FileTOFUStore at path, which need not exist yet.
 func NewFileTOFUStore(path string) *FileTOFUStore {
@@ -69,29 +87,12 @@ func (s *FileTOFUStore) Save(pemBytes []byte) error {
 		return fmt.Errorf("%w: %v", ErrTOFUStoreSave, err)
 	}
 
-	tmp, err := os.CreateTemp(filepath.Dir(s.path), ".tofu-*.tmp")
+	tmpName, err := writeTempFile(filepath.Dir(s.path), pemBytes)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrTOFUStoreSave, err)
 	}
-	tmpName := tmp.Name()
 	// The temp name is redundant after a successful link, so always remove it.
 	defer os.Remove(tmpName)
-
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return fmt.Errorf("%w: %v", ErrTOFUStoreSave, err)
-	}
-	if _, err := tmp.Write(pemBytes); err != nil {
-		tmp.Close()
-		return fmt.Errorf("%w: %v", ErrTOFUStoreSave, err)
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return fmt.Errorf("%w: %v", ErrTOFUStoreSave, err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("%w: %v", ErrTOFUStoreSave, err)
-	}
 
 	if err := os.Link(tmpName, s.path); err != nil {
 		if errors.Is(err, os.ErrExist) {
@@ -105,6 +106,60 @@ func (s *FileTOFUStore) Save(pemBytes []byte) error {
 		return fmt.Errorf("%w: %v", ErrTOFUStoreSave, err)
 	}
 	return nil
+}
+
+// CheckSave returns an error if Save could not store an anchor, so a missing
+// or unwritable directory fails at startup instead of at enrollment. It
+// repeats the steps of Save with probe files that it removes: create and
+// write a temp file in the anchor's directory, hard-link it to a second
+// name, and sync the directory. TOFUAnchor calls it while no anchor is
+// stored.
+func (s *FileTOFUStore) CheckSave() error {
+	if s.path == "" {
+		return fmt.Errorf("%w: empty path", ErrTOFUStoreSave)
+	}
+	dir := filepath.Dir(s.path)
+	probeName, err := writeTempFile(dir, []byte("probe"))
+	if err != nil {
+		return fmt.Errorf("%w: cannot save to %s: %w", ErrTOFUStoreSave, dir, err)
+	}
+	// Removal is best-effort, as in Save: a file that cannot be removed
+	// right away does not stop an anchor from being saved.
+	defer os.Remove(probeName)
+	probeLinkName := probeName + ".link"
+	if err := os.Link(probeName, probeLinkName); err != nil {
+		return fmt.Errorf("%w: cannot save to %s: %w", ErrTOFUStoreSave, dir, err)
+	}
+	defer os.Remove(probeLinkName)
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("%w: cannot save to %s: %w", ErrTOFUStoreSave, dir, err)
+	}
+	return nil
+}
+
+// writeTempFile writes data to a new 0o600 temp file in dir, syncs and
+// closes it, and returns its name. On error no file is left behind.
+func writeTempFile(dir string, data []byte) (string, error) {
+	tmp, err := os.CreateTemp(dir, ".tofu-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	name := tmp.Name()
+	err = tmp.Chmod(0o600)
+	if err == nil {
+		_, err = tmp.Write(data)
+	}
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(name)
+		return "", err
+	}
+	return name, nil
 }
 
 // ErrInvalidTOFUAnchor is returned when a TOFU trust anchor is not a single
@@ -144,11 +199,6 @@ func TOFUAnchorFromPEM(pemBytes []byte) (*LocalVerifier, []byte, error) {
 	if hasServerAuth(cert) {
 		return nil, nil, fmt.Errorf("%w: %w", ErrInvalidTOFUAnchor, ErrTrustAnchorServerAuth)
 	}
-	pool := x509.NewCertPool()
-	pool.AddCert(cert)
-	v, err := NewLocalVerifier(pool)
-	if err != nil {
-		return nil, nil, err
-	}
+	v := newLocalVerifierFromAnchors([]*x509.Certificate{cert})
 	return v, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}), nil
 }
