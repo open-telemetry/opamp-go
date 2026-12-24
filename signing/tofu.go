@@ -23,13 +23,20 @@ type TOFUStore interface {
 	Save(pemBytes []byte) error
 }
 
-// A TOFUStore may also implement CheckSave() error, as [FileTOFUStore] does.
-// While no anchor is stored, [TOFUAnchor] calls it at client startup and
-// fails Start if it returns an error, so a store that cannot save fails
-// early instead of at every enrollment attempt. A store that wraps another
-// should forward CheckSave, or override it if it saves elsewhere: one that
-// embeds the TOFUStore interface does not inherit it, and one that embeds
-// *FileTOFUStore does.
+// TOFUSaveChecker is an optional interface for a [TOFUStore].
+// [FileTOFUStore] implements it.
+//
+// While no anchor is stored, [TOFUAnchor] calls CheckSave when the client
+// starts. If it returns an error, Start fails. So a store that cannot save
+// an anchor fails at startup, not at enrollment.
+//
+// A store that wraps another store must implement CheckSave too, or the
+// check is skipped. Embedding *FileTOFUStore does this; embedding the
+// TOFUStore interface does not.
+type TOFUSaveChecker interface {
+	// CheckSave returns an error if Save could not store an anchor.
+	CheckSave() error
+}
 
 // ErrTOFUStoreSave wraps failures to persist the TOFU trust anchor.
 var ErrTOFUStoreSave = errors.New("signing: save TOFU trust anchor")
@@ -39,11 +46,14 @@ var ErrTOFUStoreSave = errors.New("signing: save TOFU trust anchor")
 // it must be deleted before the Agent can enroll.
 var ErrTOFUAnchorFileEmpty = errors.New("signing: TOFU trust anchor file exists but is empty")
 
-// FileTOFUStore implements [TOFUStore] with a single PEM file, created with
-// 0o600 permissions on first Save. It is safe for concurrent use.
+// FileTOFUStore implements [TOFUStore] and [TOFUSaveChecker] with a single
+// PEM file, created with 0o600 permissions on first Save. It is safe for
+// concurrent use.
 type FileTOFUStore struct {
 	path string
 }
+
+var _ TOFUSaveChecker = (*FileTOFUStore)(nil)
 
 // NewFileTOFUStore returns a FileTOFUStore at path, which need not exist yet.
 func NewFileTOFUStore(path string) *FileTOFUStore {
