@@ -407,6 +407,20 @@ func TestReceiveMessage(t *testing.T) {
 			}))
 		},
 		hasError: true,
+	}, {
+		name: "invalid protobuf",
+		server: func(t *testing.T) *httptest.Server {
+			return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upgrader := websocket.Upgrader{}
+				conn, err := upgrader.Upgrade(w, r, nil)
+				require.NoError(t, err)
+
+				// Header byte, then field 1 announcing 5 bytes but carrying only 1.
+				err = conn.WriteMessage(websocket.BinaryMessage, []byte{0x00, 0x0a, 0x05, 0x01})
+				require.NoError(t, err)
+			}))
+		},
+		hasError: true,
 	}}
 
 	for _, tc := range tests {

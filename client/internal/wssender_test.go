@@ -231,3 +231,37 @@ func TestWSSenderMessageSizeLimit(t *testing.T) {
 
 	assert.ErrorContains(t, err, "websocket message too large")
 }
+
+func TestWSSenderStartFailsOnFirstMessage(t *testing.T) {
+	srv := StartMockServer(t)
+	t.Cleanup(srv.Close)
+
+	conn, _, err := websocket.DefaultDialer.DialContext(context.Background(), "ws://"+srv.Endpoint, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	var sent atomic.Int64
+	sender := NewSender(&sharedinternal.NopLogger{})
+	sender.SetMaxMessageSize(1)
+	sender.SetOnMessageSent(func(context.Context, *protobufs.AgentToServer, int) { sent.Add(1) })
+	sender.NextMessage().Update(func(msg *protobufs.AgentToServer) {
+		msg.InstanceUid = []byte("test-instance-uid-16b")
+	})
+
+	err = sender.Start(context.Background(), conn)
+	require.ErrorContains(t, err, "websocket message too large")
+
+	select {
+	case <-sender.IsStopped():
+	default:
+		t.Fatal("sender must be stopped after Start failed")
+	}
+	assert.EqualValues(t, 0, sent.Load(), "a failed write must not be reported as sent")
+}
+
+func TestWSSenderSetOnMessageSentNil(t *testing.T) {
+	sender := NewSender(&sharedinternal.NopLogger{})
+	sender.SetOnMessageSent(nil)
+	require.NotNil(t, sender.onMessageSent)
+	assert.NotPanics(t, func() { sender.onMessageSent(context.Background(), &protobufs.AgentToServer{}, 1) })
+}

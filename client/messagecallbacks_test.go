@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -181,4 +182,96 @@ func TestOnDisconnectNotCalledOnStop(t *testing.T) {
 	assert.EqualValues(t, 0, disconnected.Load())
 
 	srv.Close()
+}
+
+func TestOnDisconnectCalledWhenFirstMessageCannotBeSent(t *testing.T) {
+	srv := internal.StartMockServer(t)
+	t.Cleanup(srv.Close)
+
+	var connected, disconnected atomic.Int64
+	var disconnectErr atomic.Value
+	settings := types.StartSettings{
+		// Every message exceeds the limit, so sender.Start fails right after connecting.
+		MaxMessageSize: 1,
+		Callbacks: types.Callbacks{
+			OnConnect: func(context.Context) { connected.Add(1) },
+			OnDisconnect: func(_ context.Context, err error) {
+				disconnectErr.Store(err)
+				disconnected.Add(1)
+			},
+		},
+	}
+	settings.OpAMPServerURL = "ws://" + srv.Endpoint
+	client := NewWebSocket(nil)
+	startClient(t, settings, client)
+
+	eventually(t, func() bool { return disconnected.Load() > 0 })
+	require.NoError(t, client.Stop(context.Background()))
+
+	assert.ErrorContains(t, disconnectErr.Load().(error), "websocket message too large")
+	// Stop can interrupt the last reconnect after OnConnect, in which case
+	// OnDisconnect is correctly not called for that cycle.
+	assert.GreaterOrEqual(t, connected.Load(), disconnected.Load())
+	assert.LessOrEqual(t, connected.Load()-disconnected.Load(), int64(1))
+}
+
+// resetOnWriteConn fails all writes with ECONNRESET once failWrite is set.
+type resetOnWriteConn struct {
+	net.Conn
+	failWrite *atomic.Bool
+}
+
+func (c *resetOnWriteConn) Write(b []byte) (int, error) {
+	if c.failWrite.Load() {
+		return 0, &net.OpError{Op: "write", Err: syscall.ECONNRESET}
+	}
+	return c.Conn.Write(b)
+}
+
+func TestOnDisconnectCalledWhenSenderFailsBeforeReceiver(t *testing.T) {
+	srv := internal.StartMockServer(t)
+	t.Cleanup(srv.Close)
+
+	// Only the first connection gets a write failure; reconnects work normally.
+	var failWrite atomic.Bool
+	var dials atomic.Int64
+	var connected, disconnected atomic.Int64
+	var disconnectErr atomic.Value
+	settings := types.StartSettings{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if err != nil || dials.Add(1) > 1 {
+				return c, err
+			}
+			return &resetOnWriteConn{Conn: c, failWrite: &failWrite}, nil
+		},
+		Callbacks: types.Callbacks{
+			OnConnect: func(context.Context) { connected.Add(1) },
+			OnDisconnect: func(_ context.Context, err error) {
+				disconnectErr.Store(err)
+				disconnected.Add(1)
+			},
+		},
+	}
+	settings.OpAMPServerURL = "ws://" + srv.Endpoint
+	client := NewWebSocket(nil)
+	startClient(t, settings, client)
+
+	eventually(t, func() bool { return connected.Load() == 1 })
+	assert.EqualValues(t, 0, disconnected.Load())
+
+	// The server keeps the connection open, so the receiver is still blocked
+	// in a read when the sender hits the broken connection.
+	failWrite.Store(true)
+	require.NoError(t, client.SetHealth(&protobufs.ComponentHealth{Healthy: true, LastError: "trigger send"}))
+
+	eventually(t, func() bool { return disconnected.Load() == 1 })
+	var opErr *net.OpError
+	require.ErrorAs(t, disconnectErr.Load().(error), &opErr)
+	assert.Equal(t, syscall.ECONNRESET, opErr.Err)
+
+	// The client reconnects on a working connection.
+	eventually(t, func() bool { return connected.Load() == 2 })
+	require.NoError(t, client.Stop(context.Background()))
+	assert.EqualValues(t, 1, disconnected.Load())
 }
