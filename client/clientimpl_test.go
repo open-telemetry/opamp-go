@@ -1884,10 +1884,14 @@ func TestOfferUpdatedVersion(t *testing.T) {
 		})
 
 		newByte := []byte{45}
+		updatedPackageHash := []byte("updated package hash")
 		testCase.available.Packages["package1"].Version = "1.0.1"
+		testCase.available.Packages["package1"].Hash = updatedPackageHash
 		testCase.available.AllPackagesHash = append(testCase.available.AllPackagesHash, newByte...)
 		testCase.expectedStatus.Packages["package1"].AgentHasVersion = "1.0.1"
+		testCase.expectedStatus.Packages["package1"].AgentHasHash = updatedPackageHash
 		testCase.expectedStatus.Packages["package1"].ServerOfferedVersion = "1.0.1"
+		testCase.expectedStatus.Packages["package1"].ServerOfferedHash = updatedPackageHash
 		testCase.expectedStatus.ServerProvidedAllPackagesHash = append(testCase.expectedStatus.ServerProvidedAllPackagesHash, newByte...)
 
 		_ = client.SetHealth(&protobufs.ComponentHealth{})

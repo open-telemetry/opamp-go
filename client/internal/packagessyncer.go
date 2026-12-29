@@ -131,16 +131,15 @@ func (s *packagesSyncer) doSync(ctx context.Context) {
 		s.logger.Errorf(ctx, "Package syncing failed: %v", err)
 		return
 	}
-	if bytes.Equal(hash, s.available.AllPackagesHash) {
+	// A failed uninstall leaves the last successful hash unchanged. If the server
+	// restores that offer, the hash matches even if reinstalling a package fails.
+	// Keep retrying while there are failures or interrupted operations to resolve.
+	if bytes.Equal(hash, s.available.AllPackagesHash) && !s.hasPackageFailureToRetry() {
 		s.logger.Debugf(ctx, "All packages are already up to date.")
 		return
 	}
 
-	failed := false
-	if err := s.deleteUnneededLocalPackages(ctx); err != nil {
-		s.logger.Errorf(ctx, "Cannot delete unneeded packages: %v", err)
-		failed = true
-	}
+	failed := s.deleteUnneededLocalPackages(ctx)
 
 	// Iterate through offered packages and sync them all from server.
 	for name, pkg := range s.available.Packages {
@@ -166,6 +165,23 @@ func (s *packagesSyncer) doSync(ctx context.Context) {
 	_ = s.reportStatuses(ctx, true)
 }
 
+func (s *packagesSyncer) hasPackageFailureToRetry() bool {
+	for name, status := range s.statuses.Packages {
+		switch status.GetStatus() {
+		case protobufs.PackageStatusEnum_PackageStatusEnum_Uninstalling,
+			protobufs.PackageStatusEnum_PackageStatusEnum_UninstallFailed:
+			return true
+		case protobufs.PackageStatusEnum_PackageStatusEnum_InstallFailed,
+			protobufs.PackageStatusEnum_PackageStatusEnum_Installing,
+			protobufs.PackageStatusEnum_PackageStatusEnum_Downloading:
+			if _, offered := s.available.Packages[name]; offered {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // syncPackage downloads the package from the server and installs it.
 func (s *packagesSyncer) syncPackage(
 	ctx context.Context,
@@ -186,12 +202,20 @@ func (s *packagesSyncer) syncPackage(
 
 	pkgLocal, err := s.localState.PackageState(pkgName)
 	if err != nil {
+		err = fmt.Errorf("cannot read state for package %s: %v", pkgName, err)
+		status.Status = protobufs.PackageStatusEnum_PackageStatusEnum_InstallFailed
+		status.ErrorMessage = err.Error()
 		return err
 	}
 
 	mustCreate := !pkgLocal.Exists
 	if pkgLocal.Exists {
-		if bytes.Equal(pkgLocal.Hash, pkgAvail.Hash) {
+		if status.Status == protobufs.PackageStatusEnum_PackageStatusEnum_Installed &&
+			bytes.Equal(pkgLocal.Hash, pkgAvail.Hash) {
+			// Clear any stale failures now that the local package matches the offer.
+			status.ErrorMessage = ""
+			status.AgentHasHash = pkgLocal.Hash
+			status.AgentHasVersion = pkgLocal.Version
 			s.logger.Debugf(ctx, "Package %s hash is unchanged, skipping", pkgName)
 			return nil
 		}
@@ -205,6 +229,20 @@ func (s *packagesSyncer) syncPackage(
 			}
 			// And mark that it needs to be created.
 			mustCreate = true
+		}
+	}
+
+	// When the server re-offers a package after a failed or interrupted uninstall,
+	// update its status for the new install attempt.
+	if status.Status == protobufs.PackageStatusEnum_PackageStatusEnum_UninstallFailed ||
+		status.Status == protobufs.PackageStatusEnum_PackageStatusEnum_Uninstalling {
+		status.ErrorMessage = ""
+		if mustCreate {
+			status.AgentHasVersion = ""
+			status.AgentHasHash = nil
+		} else {
+			status.AgentHasVersion = pkgLocal.Version
+			status.AgentHasHash = pkgLocal.Hash
 		}
 	}
 
@@ -227,9 +265,13 @@ func (s *packagesSyncer) syncPackage(
 	err = s.syncPackageFile(ctx, pkgName, pkgAvail.File)
 	if err == nil {
 		// Only save the state on success, so that next sync does not retry this package.
-		pkgLocal.Hash = pkgAvail.Hash
-		pkgLocal.Version = pkgAvail.Version
-		if err := s.localState.SetPackageState(pkgName, pkgLocal); err == nil {
+		state := types.PackageState{
+			Exists:  true,
+			Type:    pkgAvail.Type,
+			Hash:    pkgAvail.Hash,
+			Version: pkgAvail.Version,
+		}
+		if err = s.localState.SetPackageState(pkgName, state); err == nil {
 			status.Status = protobufs.PackageStatusEnum_PackageStatusEnum_Installed
 			status.ErrorMessage = ""
 			status.AgentHasHash = pkgAvail.Hash
@@ -348,34 +390,69 @@ func (s *packagesSyncer) updateDownloadDetails(pkgName string) func(context.Cont
 
 // deleteUnneededLocalPackages deletes local packages that are not
 // needed anymore. This is done by comparing the local package state
-// with the server's package state.
-func (s *packagesSyncer) deleteUnneededLocalPackages(ctx context.Context) error {
+// with the server's package state. It returns whether any operation failed.
+func (s *packagesSyncer) deleteUnneededLocalPackages(ctx context.Context) bool {
 	// Read the list of packages we have locally.
 	localPackages, err := s.localState.Packages()
 	if err != nil {
-		return err
+		s.logger.Errorf(ctx, "Cannot list local packages: %v", err)
+		return true
 	}
 
-	var lastErr error
+	failedUninstalls := make(map[string]struct{})
 	for _, localPkg := range localPackages {
 		// Do we have a package that is not offered?
 		if _, offered := s.available.Packages[localPkg]; !offered {
-			s.logger.Debugf(ctx, "Package %s is no longer needed, deleting.", localPkg)
-			err := s.localState.DeletePackage(localPkg)
-			if err != nil {
-				lastErr = err
+			if err := s.uninstallPackage(ctx, localPkg); err != nil {
+				s.logger.Errorf(ctx, "Cannot uninstall package %s: %v", localPkg, err)
+				failedUninstalls[localPkg] = struct{}{}
 			}
 		}
 	}
 
-	// Also remove packages that were not offered from the statuses.
+	// Remove stale status entries for unoffered packages that the uninstall loop
+	// did not encounter. Keep entries for uninstalls that failed on this pass.
 	for name := range s.statuses.Packages {
-		if _, offered := s.available.Packages[name]; !offered {
+		_, offered := s.available.Packages[name]
+		_, failed := failedUninstalls[name]
+		if !offered && !failed {
 			delete(s.statuses.Packages, name)
 		}
 	}
 
-	return lastErr
+	return len(failedUninstalls) != 0
+}
+
+func (s *packagesSyncer) uninstallPackage(ctx context.Context, pkgName string) error {
+	status := s.statuses.Packages[pkgName]
+	// If there is no existing status, create one and recover the installed version
+	// and hash from local state when available.
+	if status == nil {
+		status = &protobufs.PackageStatus{Name: pkgName}
+		s.statuses.Packages[pkgName] = status
+		local, err := s.localState.PackageState(pkgName)
+		if err != nil {
+			s.logger.Errorf(ctx, "Cannot read local state for package %s: %v", pkgName, err)
+		} else if local.Exists {
+			status.AgentHasVersion = local.Version
+			status.AgentHasHash = local.Hash
+		}
+	}
+	status.ServerOfferedVersion = ""
+	status.ServerOfferedHash = nil
+	status.ErrorMessage = ""
+	status.DownloadDetails = nil
+	status.Status = protobufs.PackageStatusEnum_PackageStatusEnum_Uninstalling
+	_ = s.reportStatuses(ctx, true)
+
+	s.logger.Debugf(ctx, "Package %s is no longer needed, deleting.", pkgName)
+	if err := s.localState.DeletePackage(pkgName); err != nil {
+		status.Status = protobufs.PackageStatusEnum_PackageStatusEnum_UninstallFailed
+		status.ErrorMessage = err.Error()
+		return err
+	}
+	delete(s.statuses.Packages, pkgName)
+	return nil
 }
 
 // reportStatuses saves the last reported statuses to provider and client state.
