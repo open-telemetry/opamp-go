@@ -92,6 +92,7 @@ func (c *wsClient) Start(ctx context.Context, settings types.StartSettings) erro
 	if err := c.common.PrepareStart(ctx, settings); err != nil {
 		return err
 	}
+	c.sender.SetOnMessageSent(c.common.Callbacks.OnMessageSent)
 
 	// Prepare connection settings.
 	c.dialer = *websocket.DefaultDialer
@@ -324,16 +325,13 @@ func (c *wsClient) tryConnectOnce(ctx context.Context) (retryAfter sharedinterna
 	}()
 	conn, resp, err := c.dialer.DialContext(ctx, c.url.String(), c.getHeader())
 	if err != nil {
-		if !c.common.IsStopping() {
-			c.common.Callbacks.OnConnectFailed(ctx, err)
-		}
 		if resp != nil {
 			duration := sharedinternal.ExtractRetryAfterHeader(resp)
 			if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-				redirecting = true
 				if err := c.handleRedirect(ctx, resp); err != nil {
 					return duration, err
 				}
+				redirecting = true
 			} else {
 				c.common.Logger.Errorf(ctx, "Server responded with status=%v", resp.Status)
 			}
@@ -469,6 +467,9 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 	// message.
 	if err := c.sender.Start(senderCtx, c.conn); err != nil {
 		c.common.Logger.Errorf(senderCtx, "Failed to send message after connection: %v", err)
+		if !c.common.IsStopping() {
+			c.common.Callbacks.OnDisconnect(ctx, err)
+		}
 		// We could not send the report, the only thing we can do is start over.
 		res.connectionFailed = c.common.PayloadTrustEnabled()
 		return
@@ -514,10 +515,15 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 			stopReceiver()
 			<-r.IsStopped()
 			res.attested = r.WasAttested()
+			if !c.common.IsStopping() {
+				// The sender failed on a broken connection, not because of Stop().
+				c.common.Callbacks.OnDisconnect(ctx, err)
+			}
 			break
 		}
 
 		c.common.Logger.Debugf(ctx, "Waiting for receiver to stop.")
+		var closeErr error
 		select {
 		case <-r.IsStopped():
 			c.common.Logger.Debugf(ctx, "Receiver stopped.")
@@ -525,20 +531,35 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 			c.common.Logger.Debugf(ctx, "Timeout waiting for receiver to stop.")
 			stopReceiver()
 			<-r.IsStopped()
+			closeErr = errCloseTimeout
 		}
 		res.attested = r.WasAttested()
+		if !c.common.IsStopping() {
+			// The sender stopped because of an UNAVAILABLE response, not because of Stop().
+			if err := r.Err(); err != nil {
+				closeErr = err
+			}
+			c.common.Callbacks.OnDisconnect(ctx, closeErr)
+		}
 	case <-r.IsStopped():
 		stopSender()
 		<-c.sender.IsStopped()
 		res.attestationFailed = r.WasAttestationFailure()
 		res.connectionFailed = r.WasConnectionError()
 		res.attested = r.WasAttested()
+		if !c.common.IsStopping() {
+			c.common.Callbacks.OnDisconnect(ctx, r.Err())
+		}
 	}
 	res.retryAfter = r.RetryAfter()
 	res.unavailable = r.WasUnavailable()
 	res.responded = r.WasUnavailableAfterResponse()
 	return
 }
+
+// errCloseTimeout is reported by OnDisconnect when the client closed the
+// connection and the server did not complete the close handshake in time.
+var errCloseTimeout = errors.New("timeout waiting for the server to close the connection")
 
 // cycleResult describes how a runOneCycle call ended.
 type cycleResult struct {
