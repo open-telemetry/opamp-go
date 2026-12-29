@@ -439,3 +439,54 @@ func TestAttestationE2EUnavailableBacksOff(t *testing.T) {
 	// Consecutive UNAVAILABLE responses increase the delay.
 	assert.GreaterOrEqual(t, connects[2].Sub(connects[1]), 4*initialInterval)
 }
+
+type blockingStore struct {
+	signing.TOFUStore
+	saving  chan struct{}
+	unblock chan struct{}
+	saved   chan struct{}
+}
+
+func (s *blockingStore) Save(pemBytes []byte) error {
+	close(s.saving)
+	<-s.unblock
+	defer close(s.saved)
+	return s.TOFUStore.Save(pemBytes)
+}
+
+func TestAttestationE2EStopWhileTOFUSaveBlocks(t *testing.T) {
+	pki := newE2EPKI(t)
+	srv := startE2EServer(t, testhelpers.GetAvailableLocalAddress(), e2eServerOpts{signer: pki.signer})
+	store := &blockingStore{
+		TOFUStore: signing.NewFileTOFUStore(filepath.Join(t.TempDir(), "anchor.pem")),
+		saving:    make(chan struct{}),
+		unblock:   make(chan struct{}),
+		saved:     make(chan struct{}),
+	}
+	// Deferred functions run before t.Cleanup, so the store is released before
+	// the client cleanup waits for Stop.
+	defer func() {
+		close(store.unblock)
+		select {
+		case <-store.saving:
+		default:
+			return
+		}
+		// Wait for the write to finish before the temporary directory is removed.
+		select {
+		case <-store.saved:
+		case <-time.After(e2eTimeout):
+			t.Error("TOFUStore did not finish saving")
+		}
+	}()
+	c := startE2EClient(t, transports[0], srv.addr, signing.TOFUAnchor(store), attestedCaps)
+	<-store.saving
+
+	stopped := make(chan struct{})
+	go func() { c.stop(); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-time.After(defaultShutdownTimeout + 5*time.Second):
+		t.Fatal("Stop is blocked by the TOFUStore")
+	}
+}

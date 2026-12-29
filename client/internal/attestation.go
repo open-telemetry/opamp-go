@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -70,17 +71,17 @@ type attestationState struct {
 	firstSeen      bool
 	verified       *signing.VerifiedCertificate
 	pinnedChainPEM []byte
-	acceptedOnce   bool   // a signed message was accepted; not cleared by Reset
-	lastUID        []byte // instance UID seen at the last recipient check
-	prevUID        []byte // UID before a change, until a message carries the new one
+	acceptedOnce   atomic.Bool // a signed message was accepted; not cleared by Reset
+	lastUID        []byte      // instance UID seen at the last recipient check
+	prevUID        []byte      // UID before a change, until a message carries the new one
 }
 
 // HasAccepted reports whether any signed message was accepted: verified,
 // decoded, and addressed to this Agent.
 func (s *attestationState) HasAccepted() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.acceptedOnce
+	// Read without s.mu: enrollment holds s.mu while a TOFUStore.Save may
+	// block, and HasAccepted is called while stopping the connection.
+	return s.acceptedOnce.Load()
 }
 
 // newAttestationState returns state with either a verifier or, for TOFU, an
@@ -119,7 +120,7 @@ func (s *attestationState) acceptRecipient(uid []byte) error {
 	if err := s.checkRecipientLocked(uid); err != nil {
 		return err
 	}
-	s.acceptedOnce = true
+	s.acceptedOnce.Store(true)
 	return nil
 }
 
