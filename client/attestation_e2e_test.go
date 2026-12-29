@@ -460,7 +460,9 @@ func TestAttestationE2EStopWhileTOFUSaveBlocks(t *testing.T) {
 		saving:    make(chan struct{}),
 		unblock:   make(chan struct{}),
 	}
-	t.Cleanup(func() { close(store.unblock) })
+	// Deferred functions run before t.Cleanup, so the store is released before
+	// the client cleanup waits for Stop.
+	defer close(store.unblock)
 	c := startE2EClient(t, transports[0], srv.addr, signing.TOFUAnchor(store), attestedCaps)
 	<-store.saving
 
