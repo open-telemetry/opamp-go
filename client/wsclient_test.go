@@ -561,6 +561,71 @@ func TestRedirectWSFollowChain(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestRedirectWSClearsResponseChain(t *testing.T) {
+	redirectee := internal.StartMockServer(t)
+	redirectee.SetOnWSConnect(func(c *websocket.Conn) {})
+
+	newClient := func(t *testing.T, serverURL string) *wsClient {
+		t.Helper()
+		u, err := url.Parse(serverURL)
+		require.NoError(t, err)
+		u.Scheme = "ws"
+		client := NewWebSocket(nil)
+		client.url = u
+		client.dialer = *websocket.DefaultDialer
+		client.getHeader = func() http.Header { return http.Header{} }
+		client.common.Callbacks = types.Callbacks{
+			OnConnect:       func(context.Context) {},
+			OnConnectFailed: func(context.Context, error) {},
+		}
+		return client
+	}
+
+	t.Run("successful connection", func(t *testing.T) {
+		redirector := redirectServer("ws://"+redirectee.Endpoint, 302)
+		t.Cleanup(redirector.Close)
+		client := newClient(t, redirector.URL)
+
+		_, err := client.tryConnectOnce(context.Background())
+		require.Error(t, err)
+		require.Len(t, client.responseChain, 1)
+
+		_, err = client.tryConnectOnce(context.Background())
+		require.NoError(t, err)
+		require.Nil(t, client.responseChain)
+
+		client.connMutex.Lock()
+		if client.conn != nil {
+			_ = client.conn.Close()
+			client.conn = nil
+		}
+		client.connMutex.Unlock()
+	})
+
+	t.Run("redirect without location", func(t *testing.T) {
+		redirector := errServer()
+		t.Cleanup(redirector.Close)
+		client := newClient(t, redirector.URL)
+
+		_, err := client.tryConnectOnce(context.Background())
+		require.Error(t, err)
+		require.Nil(t, client.responseChain)
+	})
+
+	t.Run("check redirect returns error", func(t *testing.T) {
+		redirector := redirectServer("ws://"+redirectee.Endpoint, 302)
+		t.Cleanup(redirector.Close)
+		client := newClient(t, redirector.URL)
+		client.common.Callbacks.CheckRedirect = func(*http.Request, []*http.Request, []*http.Response) error {
+			return errors.New("rejected redirect")
+		}
+
+		_, err := client.tryConnectOnce(context.Background())
+		require.Error(t, err)
+		require.Nil(t, client.responseChain)
+	})
+}
+
 func TestHandlesStopBeforeStart(t *testing.T) {
 	client := NewWebSocket(nil)
 	require.Error(t, client.Stop(context.Background()))
