@@ -192,6 +192,102 @@ func TestWSClientResponseMessageSizeLimit(t *testing.T) {
 	assert.ErrorContains(t, err, "read limit")
 }
 
+func TestTryConnectOnceCallsOnConnectFailedOnce(t *testing.T) {
+	newClient := func(t *testing.T, serverURL string, onConnectFailed func(context.Context, error)) *wsClient {
+		t.Helper()
+		u, err := url.Parse(serverURL)
+		require.NoError(t, err)
+		u.Scheme = "ws"
+		client := NewWebSocket(nil)
+		client.url = u
+		client.dialer = *websocket.DefaultDialer
+		client.getHeader = func() http.Header { return http.Header{} }
+		client.common.Callbacks = types.Callbacks{
+			OnConnect:       func(context.Context) {},
+			OnConnectFailed: onConnectFailed,
+		}
+		return client
+	}
+
+	t.Run("connection refused", func(t *testing.T) {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		addr := listener.Addr().String()
+		require.NoError(t, listener.Close())
+
+		var calls atomic.Int64
+		client := newClient(t, "ws://"+addr, func(context.Context, error) {
+			calls.Add(1)
+		})
+
+		_, err = client.tryConnectOnce(context.Background())
+		require.Error(t, err)
+		assert.EqualValues(t, 1, calls.Load())
+	})
+
+	t.Run("non-redirect HTTP response", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		t.Cleanup(server.Close)
+
+		var calls atomic.Int64
+		client := newClient(t, server.URL, func(context.Context, error) {
+			calls.Add(1)
+		})
+
+		_, err := client.tryConnectOnce(context.Background())
+		require.Error(t, err)
+		assert.EqualValues(t, 1, calls.Load())
+	})
+
+	for _, test := range []struct {
+		name     string
+		location string
+		reject   bool
+		want     int
+	}{
+		{name: "redirect without Location", want: 1},
+		{name: "redirect with invalid Location", location: "://bad", want: 1},
+		{name: "redirect rejected by CheckRedirect", location: "ws://localhost/redirected", reject: true, want: 1},
+		{name: "successful redirect", location: "ws://localhost/redirected", want: 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if test.location != "" {
+					w.Header().Set("Location", test.location)
+				}
+				w.WriteHeader(http.StatusFound)
+			}))
+			t.Cleanup(server.Close)
+
+			var mu sync.Mutex
+			var failures []error
+			client := newClient(t, server.URL, func(_ context.Context, err error) {
+				mu.Lock()
+				defer mu.Unlock()
+				failures = append(failures, err)
+			})
+			if test.reject {
+				client.common.Callbacks.CheckRedirect = func(*http.Request, []*http.Request, []*http.Response) error {
+					return errors.New("redirect rejected")
+				}
+			}
+
+			_, err := client.tryConnectOnce(context.Background())
+			require.Error(t, err)
+			mu.Lock()
+			defer mu.Unlock()
+			require.Len(t, failures, test.want)
+			if test.want > 0 {
+				assert.Equal(t, err, failures[0])
+			} else {
+				assert.Equal(t, test.location, client.url.String())
+			}
+		})
+	}
+}
+
 func TestDisconnectWSByServer(t *testing.T) {
 	// Start a Server.
 	srv := internal.StartMockServer(t)

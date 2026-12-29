@@ -324,16 +324,13 @@ func (c *wsClient) tryConnectOnce(ctx context.Context) (retryAfter sharedinterna
 	}()
 	conn, resp, err := c.dialer.DialContext(ctx, c.url.String(), c.getHeader())
 	if err != nil {
-		if !c.common.IsStopping() {
-			c.common.Callbacks.OnConnectFailed(ctx, err)
-		}
 		if resp != nil {
 			duration := sharedinternal.ExtractRetryAfterHeader(resp)
 			if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-				redirecting = true
 				if err := c.handleRedirect(ctx, resp); err != nil {
 					return duration, err
 				}
+				redirecting = true
 			} else {
 				c.common.Logger.Errorf(ctx, "Server responded with status=%v", resp.Status)
 			}
