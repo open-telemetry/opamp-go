@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"net"
 	"net/http"
+	"runtime"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -215,7 +216,16 @@ func TestOnDisconnectCalledWhenFirstMessageCannotBeSent(t *testing.T) {
 	assert.LessOrEqual(t, connected.Load()-disconnected.Load(), int64(1))
 }
 
-// resetOnWriteConn fails all writes with ECONNRESET once failWrite is set.
+// connectionResetError returns the error number that the platform reports when
+// the peer resets the connection.
+func connectionResetError() syscall.Errno {
+	if runtime.GOOS == "windows" {
+		return syscall.Errno(10054) // WSAECONNRESET
+	}
+	return syscall.ECONNRESET
+}
+
+// resetOnWriteConn fails all writes with a connection reset once failWrite is set.
 type resetOnWriteConn struct {
 	net.Conn
 	failWrite *atomic.Bool
@@ -223,7 +233,7 @@ type resetOnWriteConn struct {
 
 func (c *resetOnWriteConn) Write(b []byte) (int, error) {
 	if c.failWrite.Load() {
-		return 0, &net.OpError{Op: "write", Err: syscall.ECONNRESET}
+		return 0, &net.OpError{Op: "write", Err: connectionResetError()}
 	}
 	return c.Conn.Write(b)
 }
@@ -268,10 +278,107 @@ func TestOnDisconnectCalledWhenSenderFailsBeforeReceiver(t *testing.T) {
 	eventually(t, func() bool { return disconnected.Load() == 1 })
 	var opErr *net.OpError
 	require.ErrorAs(t, disconnectErr.Load().(error), &opErr)
-	assert.Equal(t, syscall.ECONNRESET, opErr.Err)
+	assert.Equal(t, connectionResetError(), opErr.Err)
 
 	// The client reconnects on a working connection.
 	eventually(t, func() bool { return connected.Load() == 2 })
 	require.NoError(t, client.Stop(context.Background()))
 	assert.EqualValues(t, 1, disconnected.Load())
+}
+
+func TestOnDisconnectReportsAttestationFailure(t *testing.T) {
+	srv := internal.StartMockServer(t)
+	t.Cleanup(srv.Close)
+	// The client requires signed messages, so an unsigned config is rejected.
+	srv.SetOnMessage(func(*protobufs.AgentToServer) *protobufs.ServerToAgent {
+		return &protobufs.ServerToAgent{RemoteConfig: remoteConfig("unsigned")}
+	})
+
+	disconnectErrs := make(chan error, 100)
+	client := NewWebSocket(nil)
+	caps := attestedCaps
+	startClient(t, types.StartSettings{
+		OpAMPServerURL:       "ws://" + srv.Endpoint,
+		Capabilities:         caps,
+		PayloadTrustProvider: newE2EPKI(t).fixedAnchor(t),
+		Callbacks: types.Callbacks{
+			OnDisconnect: func(_ context.Context, err error) { disconnectErrs <- err },
+		},
+	}, client)
+	t.Cleanup(func() { assert.NoError(t, client.Stop(context.Background())) })
+
+	select {
+	case err := <-disconnectErrs:
+		assert.ErrorIs(t, err, internal.ErrUnsignedNonHeartbeat)
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnDisconnect was not called")
+	}
+}
+
+// An UNAVAILABLE response makes the client close the connection itself. The
+// sender then stops without an error while the receiver waits for the server.
+func TestOnDisconnectCalledAfterUnavailable(t *testing.T) {
+	tests := []struct {
+		name string
+		// closeHandler runs when the server receives the client's close message.
+		closeHandler func(conn *websocket.Conn) error
+		assertErr    func(t *testing.T, err error)
+	}{
+		{
+			name: "server closes after the sender stopped",
+			closeHandler: func(conn *websocket.Conn) error {
+				time.Sleep(100 * time.Millisecond)
+				return conn.WriteControl(websocket.CloseMessage,
+					websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+			},
+			assertErr: func(t *testing.T, err error) {
+				assert.True(t, websocket.IsCloseError(err, websocket.CloseNormalClosure), "got %v", err)
+			},
+		},
+		{
+			name:         "server never closes",
+			closeHandler: func(*websocket.Conn) error { return nil },
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, errCloseTimeout)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := internal.StartMockServer(t)
+			t.Cleanup(srv.Close)
+			srv.SetOnWSConnect(func(conn *websocket.Conn) {
+				conn.SetCloseHandler(func(int, string) error { return tc.closeHandler(conn) })
+			})
+			// Only the first message is answered with UNAVAILABLE.
+			var messages atomic.Int64
+			srv.SetOnMessage(func(*protobufs.AgentToServer) *protobufs.ServerToAgent {
+				if messages.Add(1) > 1 {
+					return nil
+				}
+				return &protobufs.ServerToAgent{ErrorResponse: &protobufs.ServerErrorResponse{
+					Type: protobufs.ServerErrorResponseType_ServerErrorResponseType_Unavailable,
+				}}
+			})
+
+			var connected atomic.Int64
+			disconnectErrs := make(chan error, 100)
+			client := NewWebSocket(nil)
+			client.connShutdownTimeout = 500 * time.Millisecond
+			startClient(t, types.StartSettings{
+				OpAMPServerURL: "ws://" + srv.Endpoint,
+				Callbacks: types.Callbacks{
+					OnConnect:    func(context.Context) { connected.Add(1) },
+					OnDisconnect: func(_ context.Context, err error) { disconnectErrs <- err },
+				},
+			}, client)
+
+			eventually(t, func() bool { return connected.Load() == 2 })
+			require.NoError(t, client.Stop(context.Background()))
+
+			require.Len(t, disconnectErrs, 1, "one lost connection, and Stop does not count")
+			tc.assertErr(t, <-disconnectErrs)
+		})
+	}
 }

@@ -75,8 +75,10 @@ type Callbacks struct {
 
 	// OnDisconnect is called when an established connection to the Server is lost.
 	// It is only called by WebSocket clients, after a successful OnConnect, when
-	// the connection fails or is closed by the Server. err describes the reason
-	// and may be a *websocket.CloseError if the Server closed the connection.
+	// the connection fails, is closed by the Server, or is closed by the client
+	// after an UNAVAILABLE response or a failed payload verification. err
+	// describes the reason and may be a *websocket.CloseError if the Server
+	// closed the connection.
 	// It is not called when the connection is closed because Stop() was called.
 	// The client will attempt to reconnect after this callback returns.
 	OnDisconnect func(ctx context.Context, err error)

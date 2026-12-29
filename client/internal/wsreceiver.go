@@ -169,6 +169,7 @@ func (r *wsReceiver) ReceiverLoop(ctx context.Context) {
 				return
 			case res := <-result:
 				if res.err != nil {
+					r.err = res.err
 					if isAttestationFailure(res.err) {
 						// The spec requires terminating the connection.
 						// Close now so the sender cannot write more
@@ -187,7 +188,6 @@ func (r *wsReceiver) ReceiverLoop(ctx context.Context) {
 							r.connectionError = true
 						}
 					}
-					r.err = res.err
 					return
 				}
 				if r.callbacks.OnMessageReceived != nil {

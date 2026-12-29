@@ -523,6 +523,7 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 		}
 
 		c.common.Logger.Debugf(ctx, "Waiting for receiver to stop.")
+		var closeErr error
 		select {
 		case <-r.IsStopped():
 			c.common.Logger.Debugf(ctx, "Receiver stopped.")
@@ -530,8 +531,16 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 			c.common.Logger.Debugf(ctx, "Timeout waiting for receiver to stop.")
 			stopReceiver()
 			<-r.IsStopped()
+			closeErr = errCloseTimeout
 		}
 		res.attested = r.WasAttested()
+		if !c.common.IsStopping() {
+			// The sender stopped because of an UNAVAILABLE response, not because of Stop().
+			if err := r.Err(); err != nil {
+				closeErr = err
+			}
+			c.common.Callbacks.OnDisconnect(ctx, closeErr)
+		}
 	case <-r.IsStopped():
 		stopSender()
 		<-c.sender.IsStopped()
@@ -547,6 +556,10 @@ func (c *wsClient) runOneCycle(ctx context.Context, sendFirstMessage bool, bpoli
 	res.responded = r.WasUnavailableAfterResponse()
 	return
 }
+
+// errCloseTimeout is reported by OnDisconnect when the client closed the
+// connection and the server did not complete the close handshake in time.
+var errCloseTimeout = errors.New("timeout waiting for the server to close the connection")
 
 // cycleResult describes how a runOneCycle call ended.
 type cycleResult struct {
