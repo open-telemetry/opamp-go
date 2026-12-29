@@ -240,6 +240,52 @@ func TestTryConnectOnceCallsOnConnectFailedOnce(t *testing.T) {
 		require.Error(t, err)
 		assert.EqualValues(t, 1, calls.Load())
 	})
+
+	for _, test := range []struct {
+		name     string
+		location string
+		reject   bool
+		want     int
+	}{
+		{name: "redirect without Location", want: 1},
+		{name: "redirect with invalid Location", location: "://bad", want: 1},
+		{name: "redirect rejected by CheckRedirect", location: "ws://localhost/redirected", reject: true, want: 1},
+		{name: "successful redirect", location: "ws://localhost/redirected", want: 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if test.location != "" {
+					w.Header().Set("Location", test.location)
+				}
+				w.WriteHeader(http.StatusFound)
+			}))
+			t.Cleanup(server.Close)
+
+			var mu sync.Mutex
+			var failures []error
+			client := newClient(t, server.URL, func(_ context.Context, err error) {
+				mu.Lock()
+				defer mu.Unlock()
+				failures = append(failures, err)
+			})
+			if test.reject {
+				client.common.Callbacks.CheckRedirect = func(*http.Request, []*http.Request, []*http.Response) error {
+					return errors.New("redirect rejected")
+				}
+			}
+
+			_, err := client.tryConnectOnce(context.Background())
+			require.Error(t, err)
+			mu.Lock()
+			defer mu.Unlock()
+			require.Len(t, failures, test.want)
+			if test.want > 0 {
+				assert.Equal(t, err, failures[0])
+			} else {
+				assert.Equal(t, test.location, client.url.String())
+			}
+		})
+	}
 }
 
 func TestDisconnectWSByServer(t *testing.T) {
