@@ -570,11 +570,16 @@ func (c *ClientCommon) SetPackageStatuses(statuses *protobufs.PackageStatuses) e
 		return errReportsPackageStatusesNotSet
 	}
 
-	if statuses.ServerProvidedAllPackagesHash == nil {
+	if statuses == nil {
+		return errPackageStatusesMissing
+	}
+
+	previous := c.ClientSyncedState.PackageStatuses()
+	if statuses.ServerProvidedAllPackagesHash == nil && len(previous.GetServerProvidedAllPackagesHash()) > 0 {
 		return errServerProvidedAllPackagesHashNil
 	}
 
-	statusChanged := !proto.Equal(c.ClientSyncedState.PackageStatuses(), statuses)
+	statusChanged := !proto.Equal(previous, statuses)
 
 	if err := c.ClientSyncedState.SetPackageStatuses(statuses); err != nil {
 		return err
