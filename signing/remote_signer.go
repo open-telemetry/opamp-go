@@ -17,7 +17,7 @@ import (
 
 // Limits on responses from the signing service, so a faulty or compromised
 // service cannot exhaust memory. A signature response is capped at 64 KiB,
-// far above the largest signature (512 bytes for RSA-4096). A chain or CA
+// far above the largest signature (4627 bytes for ML-DSA-87). A chain or CA
 // response is capped at 1 MiB; a PEM chain or root is a few kilobytes, so
 // this leaves room for long chains and large keys.
 const (
