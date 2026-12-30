@@ -149,6 +149,19 @@ func TestPrepareStartLogsTrustAnchorNotValidNow(t *testing.T) {
 		assert.Len(t, logger.errorMessages, 1)
 	})
 
+	t.Run("expired, verifier without validity check", func(t *testing.T) {
+		logger := &errorRecordingLogger{}
+		c := newTestClientCommon(t, requiresAttestation)
+		c.Logger = logger
+		v, err := newProvider(t, time.Now().Add(-48*time.Hour), time.Now().Add(-24*time.Hour)).Verifier()
+		require.NoError(t, err)
+		// Embedding the Verifier interface hides CheckTrustAnchorValidity, as in
+		// a custom Verifier: Start cannot check the anchor, so it logs nothing.
+		custom := struct{ signing.Verifier }{v}
+		require.NoError(t, c.PrepareStart(ctx, startSettings(signing.FixedAnchor(custom))))
+		assert.Empty(t, logger.errorMessages)
+	})
+
 	t.Run("valid", func(t *testing.T) {
 		logger := &errorRecordingLogger{}
 		c := newTestClientCommon(t, requiresAttestation)
