@@ -492,11 +492,11 @@ func TestRequestInstanceUidFlagReset(t *testing.T) {
 	sender.receiveProcessor.ProcessReceivedMessage(ctx,
 		&protobufs.ServerToAgent{
 			AgentIdentification: nil,
-		})
+		}, false)
 	sender.receiveProcessor.ProcessReceivedMessage(ctx,
 		&protobufs.ServerToAgent{
 			AgentIdentification: &protobufs.AgentIdentification{NewInstanceUid: []byte("foo")},
-		})
+		}, false)
 
 	// Then the RequestInstanceUid flag stays intact.
 	assert.Equal(t, sender.receiveProcessor.clientSyncedState.flags, protobufs.AgentToServerFlags_AgentToServerFlags_RequestInstanceUid)
@@ -505,7 +505,7 @@ func TestRequestInstanceUidFlagReset(t *testing.T) {
 	sender.receiveProcessor.ProcessReceivedMessage(ctx,
 		&protobufs.ServerToAgent{
 			AgentIdentification: &protobufs.AgentIdentification{NewInstanceUid: []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}},
-		})
+		}, false)
 
 	// Then the flag is reset so we don't request a new instance uid yet again.
 	assert.Equal(t, sender.receiveProcessor.clientSyncedState.flags, protobufs.AgentToServerFlags_AgentToServerFlags_Unspecified)
@@ -562,7 +562,7 @@ func TestPackageUpdatesInParallel(t *testing.T) {
 				},
 				AllPackagesHash: []byte{1, 2, 3, 4, 5},
 			},
-		})
+		}, false)
 	sender.receiveProcessor.ProcessReceivedMessage(ctx,
 		&protobufs.ServerToAgent{
 			PackagesAvailable: &protobufs.PackagesAvailable{
@@ -579,7 +579,7 @@ func TestPackageUpdatesInParallel(t *testing.T) {
 				},
 				AllPackagesHash: []byte{1, 2, 3, 4, 5},
 			},
-		})
+		}, false)
 
 	// Make sure that both Sync calls have gone through _before_ releasing the first one.
 	// This means that they're both called in parallel, and that the race
@@ -626,11 +626,11 @@ func TestPackageUpdatesWithError(t *testing.T) {
 	sender.receiveProcessor.ProcessReceivedMessage(ctx,
 		&protobufs.ServerToAgent{
 			PackagesAvailable: &protobufs.PackagesAvailable{},
-		})
+		}, false)
 	sender.receiveProcessor.ProcessReceivedMessage(ctx,
 		&protobufs.ServerToAgent{
 			PackagesAvailable: &protobufs.PackagesAvailable{},
-		})
+		}, false)
 
 	// Make sure that even though the call to Sync errored out early, the lock
 	// was still released properly for both messages to be processed.

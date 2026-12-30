@@ -96,7 +96,7 @@ func TestServerToAgentCommand(t *testing.T) {
 			receiver := NewWSReceiver(TestLogger{t}, callbacks, nil, &sender, &clientSyncedState, nil, new(sync.Mutex), time.Second, nil, "", nil)
 			receiver.processor.ProcessReceivedMessage(context.Background(), &protobufs.ServerToAgent{
 				Command: test.command,
-			})
+			}, false)
 			assert.Equal(t, test.action, action, test.message)
 		})
 	}
@@ -154,7 +154,7 @@ func TestServerToAgentCommandExclusive(t *testing.T) {
 				Type: protobufs.CommandType_CommandType_Restart,
 			},
 			RemoteConfig: &protobufs.AgentRemoteConfig{},
-		})
+		}, false)
 		assert.Equal(t, test.calledCommand, calledCommand, test.calledCommandMsg)
 		assert.Equal(t, test.calledOnMessageConfig, calledOnMessageConfig, test.calledOnMessageConfigMsg)
 	}
@@ -212,7 +212,7 @@ func TestServerToAgentErrorResponse(t *testing.T) {
 			receiver := NewWSReceiver(TestLogger{t}, callbacks, nil, nil, &clientSyncedState, nil, new(sync.Mutex), time.Second, nil, "", nil)
 			retryAfter, unavailable := receiver.processor.ProcessReceivedMessage(context.Background(), &protobufs.ServerToAgent{
 				ErrorResponse: test.response,
-			})
+			}, false)
 			assert.Equal(t, test.retryAfter, retryAfter)
 			assert.Equal(t, test.unavailable, unavailable)
 			assert.Equal(t, test.response, received)
@@ -332,7 +332,7 @@ func TestWSPackageUpdatesInParallel(t *testing.T) {
 				},
 				AllPackagesHash: []byte{1, 2, 3, 4, 5},
 			},
-		})
+		}, false)
 	receiver.processor.ProcessReceivedMessage(ctx,
 		&protobufs.ServerToAgent{
 			PackagesAvailable: &protobufs.PackagesAvailable{
@@ -349,7 +349,7 @@ func TestWSPackageUpdatesInParallel(t *testing.T) {
 				},
 				AllPackagesHash: []byte{1, 2, 3, 4, 5},
 			},
-		})
+		}, false)
 
 	// Make sure that both Sync calls have gone through _before_ releasing the first one.
 	// This means that they're both called in parallel, and that the race
@@ -431,7 +431,7 @@ func TestReceiveMessage(t *testing.T) {
 			state.SetCapabilities(&capabilities)
 			rec := NewWSReceiver(&internal.NopLogger{}, callbacks, conn, NewSender(&internal.NopLogger{}), state, nil, new(sync.Mutex), time.Second, nil, "", nil)
 
-			err = rec.receiveMessage(context.Background(), &protobufs.ServerToAgent{})
+			_, err = rec.receiveMessage(context.Background(), &protobufs.ServerToAgent{})
 			if tc.hasError {
 				assert.Error(t, err)
 			} else {

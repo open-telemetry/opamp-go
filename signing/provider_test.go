@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -77,6 +78,44 @@ func TestTOFUAnchorVerifier(t *testing.T) {
 	require.NoError(t, err)
 	_, err = v.ValidateChain(t.Context(), ders(leaf), time.Now(), testHost)
 	assert.NoError(t, err)
+}
+
+// embeddingStore wraps a FileTOFUStore by embedding it, as callers that add
+// their own checks around Load or Save do.
+type embeddingStore struct {
+	*FileTOFUStore
+}
+
+func TestTOFUAnchorVerifierChecksSaveWhileNotEnrolled(t *testing.T) {
+	anchorPath := filepath.Join(t.TempDir(), "missing-dir", "anchor.pem")
+
+	_, err := TOFUAnchor(NewFileTOFUStore(anchorPath)).Verifier()
+	assert.ErrorIs(t, err, ErrTOFUStoreSave)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+
+	_, err = TOFUAnchor(embeddingStore{NewFileTOFUStore(anchorPath)}).Verifier()
+	assert.ErrorIs(t, err, ErrTOFUStoreSave)
+}
+
+// A stored anchor in a read-only directory, such as a pre-provisioned
+// Kubernetes Secret, loads: the directory is probed only while none is stored.
+func TestTOFUAnchorVerifierSkipsSaveCheckWhenEnrolled(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory permissions do not prevent writes on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root can write to a read-only directory")
+	}
+	root, _ := newTestCA(t, AlgorithmECDSAP256SHA256)
+	dir := t.TempDir()
+	anchorPath := filepath.Join(dir, "anchor.pem")
+	require.NoError(t, os.WriteFile(anchorPath, pemCert(root), 0o600))
+	require.NoError(t, os.Chmod(dir, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	v, err := TOFUAnchor(NewFileTOFUStore(anchorPath)).Verifier()
+	require.NoError(t, err)
+	assert.NotNil(t, v)
 }
 
 func TestTOFUAnchorEnroll(t *testing.T) {

@@ -16,6 +16,58 @@ func TestNewLocalVerifierNilRoots(t *testing.T) {
 	assert.ErrorIs(t, err, ErrNilRoots)
 }
 
+func TestCheckTrustAnchorValidity(t *testing.T) {
+	now := time.Now()
+	newCA := func(t *testing.T, cn string, notBefore, notAfter time.Time) []byte {
+		t.Helper()
+		ca, _, err := GenerateCA(AlgorithmECDSAP256SHA256, CertOptions{CommonName: cn, NotBefore: notBefore, NotAfter: notAfter})
+		require.NoError(t, err)
+		return pemCert(ca)
+	}
+	expired := newCA(t, "expired root", now.Add(-48*time.Hour), now.Add(-24*time.Hour))
+	notYetValid := newCA(t, "future root", now.Add(24*time.Hour), now.Add(48*time.Hour))
+	current := newCA(t, "current root", now.Add(-time.Hour), now.Add(time.Hour))
+
+	for _, tc := range []struct {
+		name        string
+		anchorPEM   []byte
+		wantInError []string
+	}{
+		{"expired", expired, []string{"CN=expired root"}},
+		{"not yet valid", notYetValid, []string{"CN=future root"}},
+		{"none valid in a bundle", append(append([]byte{}, expired...), notYetValid...), []string{"CN=expired root", "CN=future root"}},
+		{"one valid in a bundle", append(append([]byte{}, expired...), current...), nil},
+		{"valid", current, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, err := VerifierFromPEM(tc.anchorPEM)
+			require.NoError(t, err)
+			err = v.CheckTrustAnchorValidity(now)
+			if tc.wantInError == nil {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorIs(t, err, ErrNoValidTrustAnchor)
+			for _, want := range tc.wantInError {
+				assert.ErrorContains(t, err, want)
+			}
+		})
+	}
+
+	t.Run("TOFU anchor", func(t *testing.T) {
+		v, _, err := TOFUAnchorFromPEM(expired)
+		require.NoError(t, err)
+		assert.ErrorIs(t, v.CheckTrustAnchorValidity(now), ErrNoValidTrustAnchor)
+	})
+
+	t.Run("pool without known certificates", func(t *testing.T) {
+		root, _ := newTestCA(t, AlgorithmECDSAP256SHA256)
+		v, err := NewLocalVerifier(rootPool(root))
+		require.NoError(t, err)
+		assert.NoError(t, v.CheckTrustAnchorValidity(now.Add(10*365*24*time.Hour)))
+	})
+}
+
 func TestLocalVerifier(t *testing.T) {
 	root, rootKey := newTestCA(t, AlgorithmECDSAP256SHA256)
 	leaf, key := newTestLeaf(t, AlgorithmECDSAP256SHA256, root, rootKey)

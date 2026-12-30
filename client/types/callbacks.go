@@ -51,6 +51,16 @@ type MessageData struct {
 
 	// CustomMessage contains a custom message sent by the server.
 	CustomMessage *protobufs.CustomMessage
+
+	// PayloadTrustVerified is true if the message was signed and its
+	// signature verified under the payload trust anchor
+	// (StartSettings.PayloadTrustProvider). It is false for an unsigned
+	// heartbeat (instance_uid only), which a Server may send, and when
+	// payload trust verification is off. A message that fails verification
+	// is never delivered. With TOFU, the message that delivers the anchor is
+	// reported true: it is verified under the anchor it delivers. Commands go
+	// to OnCommand and are not reported here.
+	PayloadTrustVerified bool
 }
 
 // Callbacks contains functions that are executed when the client encounters
@@ -66,6 +76,11 @@ type Callbacks struct {
 	// May be called after Start() is called and every time a connection is established to the Server.
 	// For WebSocket clients this is called after the handshake is completed without any error.
 	// For HTTP clients this is called for any request if the response status is OK.
+	//
+	// With payload trust verification (StartSettings.PayloadTrustProvider),
+	// OnConnect is called before the Server message that follows it is
+	// verified, so it does not show that the Server is trusted. Use
+	// MessageData.PayloadTrustVerified in OnMessage for that.
 	OnConnect func(ctx context.Context)
 
 	// OnConnectFailed is called when the connection to the Server cannot be established.

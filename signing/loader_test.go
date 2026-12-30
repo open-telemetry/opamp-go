@@ -4,10 +4,12 @@ import (
 	"crypto"
 	"crypto/ecdh"
 	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/pem"
+	"math/big"
 	"os"
 	"path/filepath"
 	"testing"
@@ -53,10 +55,18 @@ func TestVerifierFromFile(t *testing.T) {
 	_, err = VerifierFromFile(writeFile(t, "bundle.pem", append(pemCert(root), pemCert(tlsRoot)...)))
 	assert.ErrorIs(t, err, ErrLoadCAFile)
 	assert.ErrorIs(t, err, ErrTrustAnchorServerAuth)
+
+	// A signing leaf in the anchor file fails at load, even next to a CA:
+	// it would verify only until the leaf rotates.
+	_, err = VerifierFromFile(writeFile(t, "leaf.pem", append(pemCert(root), pemCert(leaf)...)))
+	assert.ErrorIs(t, err, ErrLoadCAFile)
+	assert.ErrorIs(t, err, ErrTrustAnchorNotCA)
+	assert.ErrorContains(t, err, leaf.Subject.String())
 }
 
 func TestVerifierFromPEM(t *testing.T) {
-	root, _ := newTestCA(t, AlgorithmECDSAP256SHA256)
+	root, rootKey := newTestCA(t, AlgorithmECDSAP256SHA256)
+	leaf, _ := newTestLeaf(t, AlgorithmECDSAP256SHA256, root, rootKey)
 
 	_, err := VerifierFromPEM(nil)
 	assert.ErrorIs(t, err, ErrLoadCAFile)
@@ -68,6 +78,24 @@ func TestVerifierFromPEM(t *testing.T) {
 	_, err = VerifierFromPEM(pemCert(tlsRoot))
 	assert.ErrorIs(t, err, ErrLoadCAFile)
 	assert.ErrorIs(t, err, ErrTrustAnchorServerAuth)
+
+	_, err = VerifierFromPEM(pemCert(leaf))
+	assert.ErrorIs(t, err, ErrLoadCAFile)
+	assert.ErrorIs(t, err, ErrTrustAnchorNotCA)
+	assert.ErrorContains(t, err, leaf.Subject.String())
+
+	// A certificate without a Subject is named by its serial number.
+	noSubjectKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	noSubjectDER, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(4242),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}, root, &noSubjectKey.PublicKey, rootKey)
+	require.NoError(t, err)
+	_, err = VerifierFromPEM(pemBlock("CERTIFICATE", noSubjectDER))
+	assert.ErrorIs(t, err, ErrTrustAnchorNotCA)
+	assert.ErrorContains(t, err, "serial 4242")
 
 	v, err := VerifierFromPEM(pemCert(root))
 	require.NoError(t, err)

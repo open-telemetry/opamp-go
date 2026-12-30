@@ -292,14 +292,16 @@ func parsePEMChain(pemBytes []byte) ([][]byte, error) {
 }
 
 // unwrapServerToAgent decodes rawProto (transport framing already removed)
-// into msg, verifying it first when state is non-nil.
-func unwrapServerToAgent(ctx context.Context, state *attestationState, rawProto []byte, msg *protobufs.ServerToAgent) error {
+// into msg, verifying it first when state is non-nil. It reports whether msg
+// was signed and its signature verified: false for an accepted unsigned
+// heartbeat or when state is nil.
+func unwrapServerToAgent(ctx context.Context, state *attestationState, rawProto []byte, msg *protobufs.ServerToAgent) (payloadTrustVerified bool, err error) {
 	if state == nil {
-		return proto.Unmarshal(rawProto, msg)
+		return false, proto.Unmarshal(rawProto, msg)
 	}
 	var envelope protobufs.SignedServerToAgent
 	if err := proto.Unmarshal(rawProto, &envelope); err != nil {
-		return failAttestation(fmt.Errorf("%w: %v", ErrMalformedEnvelope, err))
+		return false, failAttestation(fmt.Errorf("%w: %v", ErrMalformedEnvelope, err))
 	}
 
 	// Envelope fields are 14-16, so a plain ServerToAgent decodes as an
@@ -308,28 +310,28 @@ func unwrapServerToAgent(ctx context.Context, state *attestationState, rawProto 
 	if len(envelope.Payload) == 0 && len(envelope.Signature) == 0 && envelope.TrustChainResponse == nil {
 		if err := proto.Unmarshal(rawProto, msg); err != nil {
 			// Not a heartbeat either, so it is an unsigned non-heartbeat.
-			return failAttestation(fmt.Errorf("%w: undecodable: %v", ErrUnsignedNonHeartbeat, err))
+			return false, failAttestation(fmt.Errorf("%w: undecodable: %v", ErrUnsignedNonHeartbeat, err))
 		}
 		if internal.IsHeartbeatServerToAgent(msg) {
-			return nil
+			return false, nil
 		}
 		proto.Reset(msg)
-		return failAttestation(ErrUnsignedNonHeartbeat)
+		return false, failAttestation(ErrUnsignedNonHeartbeat)
 	}
 
 	payload, err := state.ProcessEnvelope(ctx, &envelope)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := proto.Unmarshal(payload, msg); err != nil {
-		return fmt.Errorf("client: decode inner ServerToAgent: %w", err)
+		return false, fmt.Errorf("client: decode inner ServerToAgent: %w", err)
 	}
 	if proto.Equal(msg, &protobufs.ServerToAgent{}) {
-		return failAttestation(ErrEmptyInnerServerToAgent)
+		return false, failAttestation(ErrEmptyInnerServerToAgent)
 	}
 	if err := state.acceptRecipient(msg.InstanceUid); err != nil {
 		proto.Reset(msg)
-		return failAttestation(err)
+		return false, failAttestation(err)
 	}
-	return nil
+	return true, nil
 }

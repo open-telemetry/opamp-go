@@ -13,12 +13,18 @@ import (
 // trust anchor PEM file.
 var ErrLoadCAFile = errors.New("signing: load CA file")
 
+// ErrTrustAnchorNotCA is returned when a payload trust anchor is not a CA
+// certificate. The spec defines the anchor as a root CA; a signing leaf would
+// verify only until it rotates.
+var ErrTrustAnchorNotCA = errors.New("signing: trust anchor is not a CA certificate (basicConstraints CA:TRUE not set)")
+
 // ErrParsePrivateKey wraps failures to decode a PEM-encoded private key.
 var ErrParsePrivateKey = errors.New("signing: parse private key")
 
 // VerifierFromFile constructs a LocalVerifier trusting the PEM certificates
 // in the file at caPath. Non-CERTIFICATE blocks are ignored. A certificate
-// carrying id-kp-serverAuth fails with [ErrTrustAnchorServerAuth].
+// that is not a CA fails with [ErrTrustAnchorNotCA], and one carrying
+// id-kp-serverAuth with [ErrTrustAnchorServerAuth].
 func VerifierFromFile(caPath string) (*LocalVerifier, error) {
 	if caPath == "" {
 		return nil, fmt.Errorf("%w: empty path", ErrLoadCAFile)
@@ -27,48 +33,54 @@ func VerifierFromFile(caPath string) (*LocalVerifier, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrLoadCAFile, err)
 	}
-	if err := rejectServerAuthAnchors(data); err != nil {
+	anchors, err := parseTrustAnchors(data)
+	if err != nil {
 		return nil, fmt.Errorf("%w: %s: %w", ErrLoadCAFile, caPath, err)
 	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(data) {
+	if len(anchors) == 0 {
 		return nil, fmt.Errorf("%w: no valid PEM certificates in %s", ErrLoadCAFile, caPath)
 	}
-	return NewLocalVerifier(pool)
+	return newLocalVerifierFromAnchors(anchors), nil
 }
 
 // VerifierFromPEM constructs a LocalVerifier trusting the PEM certificates
-// in pemBytes. A certificate carrying id-kp-serverAuth fails with
+// in pemBytes. A certificate that is not a CA fails with
+// [ErrTrustAnchorNotCA], and one carrying id-kp-serverAuth with
 // [ErrTrustAnchorServerAuth].
 func VerifierFromPEM(pemBytes []byte) (*LocalVerifier, error) {
 	if len(pemBytes) == 0 {
 		return nil, fmt.Errorf("%w: empty PEM bytes", ErrLoadCAFile)
 	}
-	if err := rejectServerAuthAnchors(pemBytes); err != nil {
+	anchors, err := parseTrustAnchors(pemBytes)
+	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrLoadCAFile, err)
 	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(pemBytes) {
+	if len(anchors) == 0 {
 		return nil, fmt.Errorf("%w: no valid PEM certificates in supplied bytes", ErrLoadCAFile)
 	}
-	return NewLocalVerifier(pool)
+	return newLocalVerifierFromAnchors(anchors), nil
 }
 
-// rejectServerAuthAnchors returns ErrTrustAnchorServerAuth if a certificate
-// in pemBytes carries id-kp-serverAuth, so the anchor fails at load rather
-// than on every connection. Certificates that do not parse are left to
-// AppendCertsFromPEM, which skips them.
-func rejectServerAuthAnchors(pemBytes []byte) error {
+// parseTrustAnchors returns the certificates in pemBytes. It fails with
+// ErrTrustAnchorNotCA if one is not a CA, and with ErrTrustAnchorServerAuth
+// if one carries id-kp-serverAuth, so the anchor fails at load rather than
+// on a later connection. Certificates that do not parse are skipped.
+func parseTrustAnchors(pemBytes []byte) ([]*x509.Certificate, error) {
+	var anchors []*x509.Certificate
 	for _, der := range pemCertificates(pemBytes) {
 		cert, err := x509.ParseCertificate(der)
 		if err != nil {
 			continue
 		}
-		if hasServerAuth(cert) {
-			return fmt.Errorf("%w: %s", ErrTrustAnchorServerAuth, cert.Subject)
+		if !cert.BasicConstraintsValid || !cert.IsCA {
+			return nil, fmt.Errorf("%w: %s", ErrTrustAnchorNotCA, certificateName(cert))
 		}
+		if hasServerAuth(cert) {
+			return nil, fmt.Errorf("%w: %s", ErrTrustAnchorServerAuth, certificateName(cert))
+		}
+		anchors = append(anchors, cert)
 	}
-	return nil
+	return anchors, nil
 }
 
 // LocalSignerFromFiles constructs a LocalSigner from a PEM private key

@@ -131,8 +131,9 @@ func (r *wsReceiver) RetryAfter() time.Duration {
 // To stop the receiver cancel the context and close the websocket connection
 func (r *wsReceiver) ReceiverLoop(ctx context.Context) {
 	type receivedMessage struct {
-		message *protobufs.ServerToAgent
-		err     error
+		message              *protobufs.ServerToAgent
+		payloadTrustVerified bool
+		err                  error
 	}
 
 	defer func() { close(r.stopped) }()
@@ -149,8 +150,8 @@ func (r *wsReceiver) ReceiverLoop(ctx context.Context) {
 			// To stop this goroutine, close the websocket connection
 			go func() {
 				var message protobufs.ServerToAgent
-				err := r.receiveMessage(ctx, &message)
-				result <- receivedMessage{&message, err}
+				payloadTrustVerified, err := r.receiveMessage(ctx, &message)
+				result <- receivedMessage{&message, payloadTrustVerified, err}
 			}()
 
 			select {
@@ -184,7 +185,7 @@ func (r *wsReceiver) ReceiverLoop(ctx context.Context) {
 				}
 
 				var unavailable bool
-				r.retryAfter, unavailable = r.processor.ProcessReceivedMessage(ctx, res.message)
+				r.retryAfter, unavailable = r.processor.ProcessReceivedMessage(ctx, res.message, res.payloadTrustVerified)
 				if unavailable {
 					r.unavailable = !r.retryAfter.Defined
 					r.afterResponse = responded
@@ -198,20 +199,23 @@ func (r *wsReceiver) ReceiverLoop(ctx context.Context) {
 	}
 }
 
-func (r *wsReceiver) receiveMessage(ctx context.Context, msg *protobufs.ServerToAgent) error {
+// receiveMessage reads the next message into msg and reports whether its
+// signature was verified.
+func (r *wsReceiver) receiveMessage(ctx context.Context, msg *protobufs.ServerToAgent) (payloadTrustVerified bool, err error) {
 	mt, bytes, err := r.conn.ReadMessage()
 	if err != nil {
-		return err
+		return false, err
 	}
 	if mt != websocket.BinaryMessage {
-		return fmt.Errorf("unsupported message type: %v", mt)
+		return false, fmt.Errorf("unsupported message type: %v", mt)
 	}
 	protoBytes, err := internal.StripWSMessageHeader(bytes)
 	if err != nil {
-		return fmt.Errorf("cannot decode received message: %w", err)
+		return false, fmt.Errorf("cannot decode received message: %w", err)
 	}
-	if err := unwrapServerToAgent(ctx, r.attestation, protoBytes, msg); err != nil {
-		return fmt.Errorf("cannot decode received message: %w", err)
+	payloadTrustVerified, err = unwrapServerToAgent(ctx, r.attestation, protoBytes, msg)
+	if err != nil {
+		return false, fmt.Errorf("cannot decode received message: %w", err)
 	}
-	return nil
+	return payloadTrustVerified, nil
 }

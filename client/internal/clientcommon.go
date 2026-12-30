@@ -185,6 +185,27 @@ func (p *promotingEnroller) Enroll(anchorPEM []byte) (signing.Verifier, error) {
 	return v, nil
 }
 
+// trustAnchorValidityChecker is implemented by a Verifier that can check its
+// trust anchor's validity period, such as [signing.LocalVerifier] or a type
+// that embeds one.
+type trustAnchorValidityChecker interface {
+	CheckTrustAnchorValidity(now time.Time) error
+}
+
+// logTrustAnchorNotValidNow logs if no certificate of v's trust anchor is
+// valid now, since every message would then fail verification. It does not
+// fail Start: the clock may only be wrong at boot, and messages verify once
+// it is corrected.
+func (c *ClientCommon) logTrustAnchorNotValidNow(ctx context.Context, v signing.Verifier) {
+	checker, ok := v.(trustAnchorValidityChecker)
+	if !ok {
+		return
+	}
+	if err := checker.CheckTrustAnchorValidity(time.Now()); err != nil {
+		c.Logger.Errorf(ctx, "Payload trust anchor is not valid now; Server messages will be rejected until the clock is correct or the anchor is replaced: %v", err)
+	}
+}
+
 // PrepareStart prepares the client state for the next Start() call.
 // It returns an error if the client is already started, or if the settings are invalid.
 func (c *ClientCommon) PrepareStart(
@@ -316,6 +337,10 @@ func (c *ClientCommon) PrepareStart(
 		c.ClientSyncedState.SetConnectionSettingsStatus(settings.LastConnectionSettingsStatus)
 	}
 
+	// Logged last, once no check can still fail Start.
+	if c.PayloadVerifier != nil {
+		c.logTrustAnchorNotValidNow(ctx, c.PayloadVerifier)
+	}
 	return nil
 }
 

@@ -27,7 +27,8 @@ func TestProcessEnvelopeFirstMessageAndPinnedLeaf(t *testing.T) {
 	assert.Equal(t, env.Payload, got)
 	assert.False(t, state.HasAccepted(), "accepted only once the recipient is checked")
 	var msg protobufs.ServerToAgent
-	require.NoError(t, unwrapServerToAgent(ctx, state, mustMarshal(t, env), &msg))
+	_, err = unwrapServerToAgent(ctx, state, mustMarshal(t, env), &msg)
+	require.NoError(t, err)
 	assert.True(t, state.HasAccepted())
 
 	// Later messages need no chain: they verify against the pinned leaf.
@@ -149,10 +150,11 @@ func TestProcessEnvelopeReset(t *testing.T) {
 	ctx := context.Background()
 
 	var msg protobufs.ServerToAgent
-	require.NoError(t, unwrapServerToAgent(ctx, state, mustMarshal(t, signedMsg(t, s, testMsg, true)), &msg))
+	_, err := unwrapServerToAgent(ctx, state, mustMarshal(t, signedMsg(t, s, testMsg, true)), &msg)
+	require.NoError(t, err)
 	state.Reset()
 
-	_, err := state.ProcessEnvelope(ctx, signedMsg(t, s, testMsg, false))
+	_, err = state.ProcessEnvelope(ctx, signedMsg(t, s, testMsg, false))
 	require.ErrorIs(t, err, ErrMissingTrustChain)
 	assert.True(t, state.HasAccepted(), "Reset keeps acceptedOnce")
 
@@ -289,14 +291,16 @@ func TestUnwrapServerToAgentAttested(t *testing.T) {
 	t.Run("signed message", func(t *testing.T) {
 		state := newAttestationState(pki.verifier(t), testHost, nil, testUID)
 		var msg protobufs.ServerToAgent
-		require.NoError(t, unwrapServerToAgent(ctx, state, mustMarshal(t, signedMsg(t, s, testMsg, true)), &msg))
+		payloadTrustVerified, err := unwrapServerToAgent(ctx, state, mustMarshal(t, signedMsg(t, s, testMsg, true)), &msg)
+		require.NoError(t, err)
+		assert.True(t, payloadTrustVerified)
 		assert.Equal(t, testMsg.InstanceUid, msg.InstanceUid)
 	})
 
 	t.Run("malformed envelope", func(t *testing.T) {
 		state := newAttestationState(pki.verifier(t), testHost, nil, testUID)
 		var msg protobufs.ServerToAgent
-		err := unwrapServerToAgent(ctx, state, []byte{0xff}, &msg)
+		_, err := unwrapServerToAgent(ctx, state, []byte{0xff}, &msg)
 		require.ErrorIs(t, err, ErrMalformedEnvelope)
 		assert.True(t, isAttestationFailure(err))
 	})
@@ -306,7 +310,7 @@ func TestUnwrapServerToAgentAttested(t *testing.T) {
 		// flags=0 encoded explicitly: a non-empty payload that decodes to an empty message.
 		env := signedEnvelope(t, s, []byte{0x30, 0x00}, true)
 		var msg protobufs.ServerToAgent
-		err := unwrapServerToAgent(ctx, state, mustMarshal(t, env), &msg)
+		_, err := unwrapServerToAgent(ctx, state, mustMarshal(t, env), &msg)
 		require.ErrorIs(t, err, ErrEmptyInnerServerToAgent)
 		assert.True(t, isAttestationFailure(err))
 	})
@@ -315,7 +319,7 @@ func TestUnwrapServerToAgentAttested(t *testing.T) {
 		state := newAttestationState(pki.verifier(t), testHost, nil, testUID)
 		env := signedEnvelope(t, s, []byte{0xff}, true)
 		var msg protobufs.ServerToAgent
-		err := unwrapServerToAgent(ctx, state, mustMarshal(t, env), &msg)
+		_, err := unwrapServerToAgent(ctx, state, mustMarshal(t, env), &msg)
 		require.Error(t, err)
 		assert.False(t, isAttestationFailure(err), "a validly signed but undecodable payload is not an attestation failure")
 	})
@@ -326,7 +330,7 @@ func TestUnwrapServerToAgentChecksRecipient(t *testing.T) {
 	s := pki.signer(t)
 	unwrap := func(state *attestationState, m *protobufs.ServerToAgent) (*protobufs.ServerToAgent, error) {
 		var got protobufs.ServerToAgent
-		err := unwrapServerToAgent(context.Background(), state, mustMarshal(t, signedMsg(t, s, m, true)), &got)
+		_, err := unwrapServerToAgent(context.Background(), state, mustMarshal(t, signedMsg(t, s, m, true)), &got)
 		return &got, err
 	}
 	msg := func(uid []byte) *protobufs.ServerToAgent { return &protobufs.ServerToAgent{InstanceUid: uid, Flags: 1} }
@@ -394,7 +398,7 @@ func TestUnwrapServerToAgentUndecodableUnsigned(t *testing.T) {
 	// but not a valid ServerToAgent, so not a heartbeat either.
 	raw := []byte{0x12, 0x03, 0x12, 0x01, 0xff}
 	var msg protobufs.ServerToAgent
-	err := unwrapServerToAgent(context.Background(), newAttestationState(nil, testHost, nil, testUID), raw, &msg)
+	_, err := unwrapServerToAgent(context.Background(), newAttestationState(nil, testHost, nil, testUID), raw, &msg)
 	assert.ErrorIs(t, err, ErrUnsignedNonHeartbeat)
 	assert.True(t, isAttestationFailure(err))
 }
@@ -442,7 +446,7 @@ func TestUnwrapServerToAgentOtherRecipientNotAccepted(t *testing.T) {
 	other := &protobufs.ServerToAgent{InstanceUid: []byte("fedcba9876543210"), Flags: 1}
 
 	var msg protobufs.ServerToAgent
-	err := unwrapServerToAgent(context.Background(), state, mustMarshal(t, signedMsg(t, pki.signer(t), other, true)), &msg)
+	_, err := unwrapServerToAgent(context.Background(), state, mustMarshal(t, signedMsg(t, pki.signer(t), other, true)), &msg)
 	assert.ErrorIs(t, err, ErrInstanceUidMismatch)
 	assert.True(t, isAttestationFailure(err))
 	assert.False(t, state.HasAccepted())
