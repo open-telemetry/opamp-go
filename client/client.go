@@ -75,7 +75,9 @@ type OpAMPClient interface {
 	SetRemoteConfigStatus(status *protobufs.RemoteConfigStatus) error
 
 	// SetPackageStatuses sets the current PackageStatuses.
-	// ServerProvidedAllPackagesHash must be non-nil.
+	// ServerProvidedAllPackagesHash may be omitted until the first server
+	// package hash has been recorded. Locally installed packages still need
+	// their own AgentHasVersion and AgentHasHash.
 	// May be called anytime after Start(), including from OnMessage handler.
 	// nil values are not allowed and will return an error.
 	SetPackageStatuses(statuses *protobufs.PackageStatuses) error
