@@ -83,23 +83,78 @@ func (agents *Agents) FindAgent(agentId InstanceId) *Agent {
 }
 
 func (agents *Agents) FindOrCreateAgent(agentId InstanceId, conn types.Connection) *Agent {
+	return agents.findOrCreateAgent(agentId, conn, false)
+}
+
+// FindOrCreateHTTPAgent retains an Agent across HTTP requests and TCP connections.
+func (agents *Agents) FindOrCreateHTTPAgent(agentId InstanceId, conn types.Connection) *Agent {
+	return agents.findOrCreateAgent(agentId, conn, true)
+}
+
+func (agents *Agents) findOrCreateAgent(agentId InstanceId, conn types.Connection, isHTTP bool) *Agent {
 	agents.mux.Lock()
 	defer agents.mux.Unlock()
 
-	// Ensure the Agent is in the agentsById map.
 	agent := agents.agentsById[agentId]
-	if agent == nil {
-		agent = NewAgent(agentId, conn)
-		agents.agentsById[agentId] = agent
-
-		// Ensure the Agent's instance id is associated with the connection.
-		if agents.connections[conn] == nil {
-			agents.connections[conn] = map[InstanceId]bool{}
+	if agent != nil {
+		httpConn, wasHTTP := agent.conn.(*httpAgentConnection)
+		if wasHTTP {
+			// Follow the Agent to the connection carrying this message, over
+			// HTTP or a WebSocket, keeping its status and queued operations.
+			previous, wasWebSocket := httpConn.use(conn, !isHTTP)
+			if wasWebSocket {
+				agents.unindex(previous, agentId)
+			}
+			if !isHTTP {
+				agents.index(conn, agentId)
+			}
+			agent.updateClientCertificate()
+			return agent
 		}
-		agents.connections[conn][agentId] = true
+		if !isHTTP {
+			return agent
+		}
+		// A WebSocket Agent now polls over HTTP. Replace its record, as when
+		// the WebSocket closes, so closing it later cannot remove the Agent.
+		agents.unindex(agent.conn, agentId)
+	}
+
+	if isHTTP {
+		conn = &httpAgentConnection{conn: conn}
+	}
+	agent = NewAgent(agentId, conn)
+	agents.agentsById[agentId] = agent
+
+	// Ensure the Agent's instance id is associated with the connection.
+	if !isHTTP {
+		agents.index(conn, agentId)
 	}
 
 	return agent
+}
+
+func (agents *Agents) index(conn types.Connection, agentId InstanceId) {
+	if agents.connections[conn] == nil {
+		agents.connections[conn] = map[InstanceId]bool{}
+	}
+	agents.connections[conn][agentId] = true
+}
+
+func (agents *Agents) unindex(conn types.Connection, agentId InstanceId) {
+	delete(agents.connections[conn], agentId)
+	if len(agents.connections[conn]) == 0 {
+		delete(agents.connections, conn)
+	}
+}
+
+func (agents *Agents) RemoveHTTPAgent(agentId InstanceId) {
+	agents.mux.Lock()
+	defer agents.mux.Unlock()
+	if agent := agents.agentsById[agentId]; agent != nil {
+		if _, ok := agent.conn.(*httpAgentConnection); ok {
+			delete(agents.agentsById, agentId)
+		}
+	}
 }
 
 func (agents *Agents) GetAgentReadonlyClone(agentId InstanceId) *Agent {
